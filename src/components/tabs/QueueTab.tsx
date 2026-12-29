@@ -1,0 +1,502 @@
+import React, { useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Copy,
+  Edit3,
+  ExternalLink,
+  Pause,
+  Play,
+  Send,
+  Trash2,
+} from 'lucide-react';
+import { PROVIDER_META, type DashboardSnapshot, type PostStatus, type PublicPost } from '../../types';
+import { apiRequest, formatDateTimePtBr } from '../../lib/api';
+
+interface QueueTabProps {
+  dashboard: DashboardSnapshot;
+  onUpdate: (snap: DashboardSnapshot) => void;
+}
+
+const STATUS_LABELS: Record<PostStatus, { label: string; color: string }> = {
+  draft: { label: 'Rascunho', color: 'text-[#584E6E]' },
+  scheduled: { label: 'Agendado', color: 'text-[#5B21B6]' },
+  paused: { label: 'Pausado', color: 'text-amber-700' },
+  publishing: { label: 'Publicando', color: 'text-[#5B21B6]' },
+  published: { label: 'Publicado', color: 'text-[#15803D]' },
+  failed: { label: 'Erro (preservado)', color: 'text-red-700' },
+};
+
+export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
+  const [filter, setFilter] = useState<'all' | 'scheduled' | 'published' | 'failed'>('all');
+  const [editingPost, setEditingPost] = useState<PublicPost | null>(null);
+  const [editCaption, setEditCaption] = useState('');
+  const [editNetworkCaptions, setEditNetworkCaptions] = useState<Record<string, string>>({});
+  const [editScheduledAt, setEditScheduledAt] = useState('');
+  const [editAi, setEditAi] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+
+  const filtered = dashboard.posts.filter((p) => {
+    if (filter === 'all') return true;
+    if (filter === 'scheduled') return p.status === 'scheduled' || p.status === 'paused' || p.status === 'draft';
+    return p.status === filter;
+  });
+
+  const openEdit = (post: PublicPost) => {
+    setEditingPost(post);
+    setEditCaption(post.baseCaption);
+    setEditNetworkCaptions({ ...post.networkCaptions });
+    const localIso = new Date(post.scheduledAt);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    setEditScheduledAt(
+      `${localIso.getFullYear()}-${pad(localIso.getMonth() + 1)}-${pad(localIso.getDate())}T${pad(
+        localIso.getHours(),
+      )}:${pad(localIso.getMinutes())}`,
+    );
+    setEditAi(post.aiGenerated);
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingPost) return;
+    setError('');
+    setBusyId(editingPost.id);
+    try {
+      const res = await apiRequest<{ dashboard: DashboardSnapshot }>(`/api/posts/${editingPost.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          baseCaption: editCaption,
+          networkCaptions: editNetworkCaptions,
+          scheduledAt: new Date(editScheduledAt).toISOString(),
+          aiGenerated: editAi,
+        }),
+      });
+      onUpdate(res.dashboard);
+      setEditingPost(null);
+      setNotice('Alterações salvas.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao atualizar post.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleTogglePause = async (post: PublicPost) => {
+    setError('');
+    setBusyId(post.id);
+    try {
+      const nextStatus = post.status === 'paused' ? 'scheduled' : 'paused';
+      const res = await apiRequest<{ dashboard: DashboardSnapshot }>(`/api/posts/${post.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      onUpdate(res.dashboard);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao alterar status.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDuplicate = async (postId: string) => {
+    setError('');
+    setBusyId(postId);
+    try {
+      const res = await apiRequest<{ dashboard: DashboardSnapshot }>(`/api/posts/${postId}/duplicate`, {
+        method: 'POST',
+      });
+      onUpdate(res.dashboard);
+      setNotice('Post duplicado para o dia seguinte.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao duplicar.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDelete = async (postId: string) => {
+    setError('');
+    setBusyId(postId);
+    try {
+      const res = await apiRequest<{ dashboard: DashboardSnapshot }>(`/api/posts/${postId}`, {
+        method: 'DELETE',
+      });
+      onUpdate(res.dashboard);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao excluir.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handlePublishNow = async (post: PublicPost, simulateError: boolean) => {
+    setError('');
+    setNotice('');
+    setBusyId(post.id);
+    try {
+      const res = await apiRequest<{ post: PublicPost; dashboard: DashboardSnapshot }>(
+        `/api/posts/${post.id}/publish-now`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ simulateError }),
+        },
+      );
+      onUpdate(res.dashboard);
+      if (simulateError) {
+        setNotice('Erro simulado executado: o post e o arquivo original foram preservados.');
+      } else if (res.post.status === 'published') {
+        setNotice(
+          'Publicado em modo demonstração! O arquivo original foi excluído automaticamente e só a miniatura permaneceu.',
+        );
+      } else {
+        setError(res.post.lastError || 'Falha ao publicar.');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao disparar publicação.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const accountById = new Map(dashboard.accounts.map((a) => [a.id, a]));
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-bold text-[#140B24]">Fila e histórico de publicações</h2>
+          <p className="text-sm text-[#584E6E]">
+            Use &ldquo;Publicar teste&rdquo; para validar a exclusão automática ou &ldquo;Simular erro&rdquo; para testar a proteção da fila.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-1 rounded-xl bg-[#F4F2F8] p-1">
+          {[
+            { id: 'all', label: 'Todos' },
+            { id: 'scheduled', label: 'Agendados' },
+            { id: 'published', label: 'Publicados' },
+            { id: 'failed', label: 'Erros' },
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setFilter(tab.id as typeof filter)}
+              className={`min-h-[36px] rounded-lg px-3 text-xs font-semibold transition-colors whitespace-nowrap ${
+                filter === tab.id
+                  ? 'bg-white text-[#140B24] shadow-sm'
+                  : 'text-[#584E6E] hover:text-[#140B24]'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {notice && (
+        <p className="rounded-xl bg-[#F0FDF4] px-4 py-3 text-sm font-medium text-[#15803D]">
+          {notice}
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="rounded-xl bg-red-50 px-4 py-3 text-sm font-medium text-red-700">
+          {error}
+        </p>
+      )}
+
+      {filtered.length === 0 ? (
+        <div className="rounded-2xl border border-[#E4DFEE] bg-white p-10 text-center">
+          <p className="text-base font-semibold text-[#140B24]">Nenhum post nesta visualização.</p>
+          <p className="mt-1 text-sm text-[#584E6E]">
+            Agende suas mídias na aba Calendário para acompanhá-las aqui.
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {filtered.map((post) => {
+            const st = STATUS_LABELS[post.status];
+            const isBusy = busyId === post.id;
+            return (
+              <article
+                key={post.id}
+                className="overflow-hidden rounded-2xl border border-[#E4DFEE] bg-white p-4 sm:p-5"
+              >
+                <div className="flex flex-col gap-4 sm:flex-row">
+                  <div className="relative h-28 w-full shrink-0 overflow-hidden rounded-xl bg-[#140B24] sm:h-28 sm:w-36">
+                    {post.media ? (
+                      <img
+                        src={post.media.thumbUrl}
+                        alt={post.media.filename}
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-full items-center justify-center text-xs text-white/70">
+                        Sem miniatura
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
+                        <span className={st.color}>{st.label}</span>
+                        <span className="text-[#C9BEE0]" aria-hidden="true">·</span>
+                        <span className="font-mono text-[#584E6E] tabular-nums">
+                          {formatDateTimePtBr(post.scheduledAt)}
+                        </span>
+                        {post.aiGenerated && (
+                          <>
+                            <span className="text-[#C9BEE0]" aria-hidden="true">·</span>
+                            <span className="text-[#5B21B6]">Declaração de IA</span>
+                          </>
+                        )}
+                      </div>
+
+                      {post.media && (
+                        <span className="font-mono text-xs text-[#584E6E]">
+                          {post.media.hasOriginalFile
+                            ? 'Original criptografado aguardando'
+                            : 'Original excluído · só miniatura mantida'}
+                        </span>
+                      )}
+                    </div>
+
+                    <p className="mt-2 line-clamp-2 text-sm text-[#1B1429]">
+                      {post.baseCaption || <em className="text-[#584E6E]">Sem legenda definida</em>}
+                    </p>
+
+                    <p className="mt-2 text-xs text-[#584E6E]">
+                      Contas:{' '}
+                      {post.accountIds.length === 0
+                        ? 'Nenhuma vinculada'
+                        : post.accountIds
+                            .map((id) => {
+                              const acc = accountById.get(id);
+                              return acc ? `${PROVIDER_META[acc.provider].shortName} (${acc.handle})` : 'Removida';
+                            })
+                            .join(' · ')}
+                    </p>
+
+                    {post.status === 'failed' && post.lastError && (
+                      <div className="mt-3 flex items-start gap-2 rounded-xl bg-red-50 px-3 py-2 text-xs text-red-800">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                        <div>
+                          <p className="font-semibold">Tentativa {post.retryCount}: {post.lastError}</p>
+                          <p className="mt-0.5">Post e arquivo original continuam seguros.</p>
+                        </div>
+                      </div>
+                    )}
+
+                    {post.status === 'published' && post.results.length > 0 && (
+                      <div className="mt-3 space-y-1.5 border-t border-[#E4DFEE] pt-3">
+                        {post.results.map((r) => (
+                          <div
+                            key={`${post.id}-${r.accountId}`}
+                            className="flex flex-wrap items-center justify-between gap-2 text-xs"
+                          >
+                            <span className="inline-flex items-center gap-1.5 font-semibold text-[#15803D]">
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              {PROVIDER_META[r.provider].shortName} ({r.handle})
+                              {r.mode === 'demo' && (
+                                <span className="font-normal text-[#5B21B6]">· demonstração</span>
+                              )}
+                            </span>
+                            <div className="flex flex-wrap items-center gap-3 font-mono text-[#584E6E] tabular-nums">
+                              {r.metrics && (
+                                <span>
+                                  {r.mode === 'demo' ? 'Métricas demo: ' : ''}
+                                  {r.metrics.views} views · {r.metrics.likes} curtidas · {r.metrics.comments} coment.
+                                </span>
+                              )}
+                              {r.publicUrl && (
+                                <a
+                                  href={r.publicUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 font-sans font-semibold text-[#5B21B6] hover:underline"
+                                >
+                                  {r.mode === 'demo' ? 'Comprovante demo' : 'Link público'}
+                                  <ExternalLink className="h-3 w-3" />
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Action Bar */}
+                    <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[#E4DFEE] pt-3">
+                      {post.status !== 'published' && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handlePublishNow(post, false)}
+                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#A3E635] px-3 text-xs font-bold text-[#140B24] hover:bg-[#84CC16] disabled:opacity-60"
+                          >
+                            <Send className="h-3.5 w-3.5" />
+                            Publicar teste
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handlePublishNow(post, true)}
+                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 text-xs font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-60"
+                          >
+                            <AlertTriangle className="h-3.5 w-3.5" />
+                            Simular erro
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleTogglePause(post)}
+                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E4DFEE] px-3 text-xs font-semibold text-[#140B24] hover:bg-[#F4F2F8]"
+                          >
+                            {post.status === 'paused' ? (
+                              <>
+                                <Play className="h-3.5 w-3.5" /> Retomar
+                              </>
+                            ) : (
+                              <>
+                                <Pause className="h-3.5 w-3.5" /> Pausar
+                              </>
+                            )}
+                          </button>
+                        </>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => openEdit(post)}
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E4DFEE] px-3 text-xs font-semibold text-[#140B24] hover:bg-[#F4F2F8]"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" />
+                        Editar
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleDuplicate(post.id)}
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E4DFEE] px-3 text-xs font-semibold text-[#140B24] hover:bg-[#F4F2F8]"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                        Duplicar
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleDelete(post.id)}
+                        aria-label="Excluir post"
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-red-200 px-3 text-xs font-semibold text-red-700 hover:bg-red-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Excluir
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Edit Modal */}
+      {editingPost && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#140B24]/70 p-4">
+          <form
+            onSubmit={(e) => void handleSaveEdit(e)}
+            className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white p-6"
+          >
+            <h3 className="text-xl font-bold text-[#140B24]">Editar post agendado</h3>
+            <div className="mt-4 space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-[#584E6E]">Data e horário</label>
+                <input
+                  type="datetime-local"
+                  value={editScheduledAt}
+                  onChange={(e) => setEditScheduledAt(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-[#E4DFEE] px-3 py-2.5 text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#584E6E]">Legenda geral</label>
+                <textarea
+                  rows={3}
+                  value={editCaption}
+                  onChange={(e) => setEditCaption(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-[#E4DFEE] p-3 text-sm"
+                />
+              </div>
+
+              {editingPost.accountIds.length > 0 && (
+                <div className="space-y-2 border-t border-[#E4DFEE] pt-3">
+                  <p className="text-xs font-semibold text-[#584E6E]">
+                    Legenda específica por rede (opcional)
+                  </p>
+                  {editingPost.accountIds.map((id) => {
+                    const acc = accountById.get(id);
+                    if (!acc) return null;
+                    return (
+                      <div key={id}>
+                        <label className="block text-xs font-medium text-[#140B24]">
+                          {PROVIDER_META[acc.provider].shortName} ({acc.handle})
+                        </label>
+                        <input
+                          type="text"
+                          value={editNetworkCaptions[acc.provider] || ''}
+                          onChange={(e) =>
+                            setEditNetworkCaptions((prev) => ({
+                              ...prev,
+                              [acc.provider]: e.target.value,
+                            }))
+                          }
+                          placeholder="Usa a legenda geral se ficar em branco"
+                          className="mt-1 w-full rounded-xl border border-[#E4DFEE] px-3 py-2 text-xs"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={editAi}
+                  onChange={(e) => setEditAi(e.target.checked)}
+                  className="h-4 w-4 accent-[#5B21B6]"
+                />
+                Declarar conteúdo gerado por IA
+              </label>
+            </div>
+
+            <div className="mt-6 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingPost(null)}
+                className="min-h-[44px] rounded-xl border border-[#E4DFEE] px-4 py-2 text-sm font-semibold text-[#140B24]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={busyId === editingPost.id}
+                className="min-h-[44px] rounded-xl bg-[#5B21B6] px-5 py-2 text-sm font-semibold text-white hover:bg-[#4C1D95]"
+              >
+                Salvar
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

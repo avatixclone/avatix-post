@@ -1,0 +1,265 @@
+{
+  "users": [],
+  "plans": [
+    {
+      "id": "free",
+      "name": "Demo gratuita",
+      "subtitle": "Para testar o fluxo sem cartão",
+      "priceMonthlyCents": 0,
+      "maxAccounts": 1,
+      "maxPostsPerMonth": 10,
+      "maxStorageMb": 250,
+      "features": [
+        "1 conta de rede social vinculada",
+        "Até 10 posts agendados por mês",
+        "250 MB de espaço temporário criptografado",
+        "Exclusão automática do original após publicar"
+      ],
+      "isDemo": true
+    },
+    {
+      "id": "pro",
+      "name": "Profissional",
+      "subtitle": "Para autônomos e criadores",
+      "priceMonthlyCents": 4990,
+      "maxAccounts": 6,
+      "maxPostsPerMonth": 120,
+      "maxStorageMb": 5000,
+      "features": [
+        "Até 6 contas vinculadas (todas as redes)",
+        "Até 120 posts agendados por mês",
+        "5 GB de espaço temporário criptografado",
+        "Importação do Google Drive opcional",
+        "Legenda personalizada por rede e hashtags salvas"
+      ],
+      "isDemo": false
+    },
+    {
+      "id": "agency",
+      "name": "Pequena empresa",
+      "subtitle": "Para lojas, clínicas e times",
+      "priceMonthlyCents": 11990,
+      "maxAccounts": 18,
+      "maxPostsPerMonth": 400,
+      "maxStorageMb": 20000,
+      "features": [
+        "Até 18 contas vinculadas",
+        "Até 400 posts agendados por mês",
+        "20 GB de espaço temporário criptografado",
+        "Reenvio automático com espera inteligente",
+        "Histórico com miniatura, link e métricas básicas"
+      ],
+      "isDemo": false
+    }
+  ],
+  "accounts": [],
+  "media": [],
+  "posts": [],
+  "hashtags": [],
+  "payments": [],
+  "auditLogs": [
+    {
+      "id": "log_ae839155f73dce87",
+      "action": "lgpd_delete",
+      "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
+      "createdAt": "2026-12-29T21:29:29.745Z"
+    },
+    {
+      "id": "log_f78cc5ec2fcec601",
+      "userId": "usr_69d02930fc59ad29",
+      "action": "mcp_key_revoked",
+      "detail": "Chave MCP \"Muse Teste\" revogada imediatamente.",
+      "createdAt": "2026-12-29T21:29:29.727Z"
+    },
+    {
+      "id": "log_9f902c284980ca4f",
+      "userId": "usr_69d02930fc59ad29",
+      "action": "post_published",
+      "detail": "Post post_f911396a19b49640 concluído (modo demonstração) em 1 conta(s). Arquivo original excluído.",
+      "createdAt": "2026-12-29T21:29:29.711Z"
+    },
+    {
+      "id": "log_074bb32ef051d271",
+      "userId": "usr_69d02930fc59ad29",
+      "action": "mcp_key_updated",
+      "detail": "Permissões da chave MCP \"Muse Teste\" atualizadas.",
+      "createdAt": "2026-12-29T21:29:29.700Z"
+    },
+    {
+      "id": "log_8822b23775c5f31e",
+      "userId": "usr_69d02930fc59ad29",
+      "action": "mcp_batch_schedule",
+      "detail": "Lote de 3 posts agendado via MCP (Muse E2E).",
+      "createdAt": "2026-12-29T21:29:29.659Z"
+    },
+    {
+      "id": "log_0ae14452fab87ce4",
+      "userId": "usr_69d02930fc59ad29",
+      "action": "mcp_media_upload",
+      "detail": "Mídia foto_mcp.png enviada via MCP (Muse E2E).",
+      "createdAt": "2026-12-29T21:29:29.625Z"
+    },
+    {
+      "id": "log_6f96e963946e0748",
+      "userId": "usr_69d02930fc59ad29",
+      "action": "mcp_key_created",
+      "detail": "Chave MCP \"Muse Teste\" (Muse) criada.",
+      "createdAt": "2026-12-29T21:29:29.597Z"
+    },
+    {
+      "id": "log_d82bdf0222adb555",
+      "userId": "usr_69d02930fc59ad29",
+      "action": "account_demo_mcp",
+      "detail": "Conta fictícia @teste.avatix criada para testes com assistente MCP.",
+      "createdAt": "2026-12-29T21:29:29.590Z"
+    },
+    {
+      "id": "log_b815d05360fb004c",
+      "userId": "usr_69d02930fc59ad29",
+      "action": "user_register",
+      "detail": "Novo cadastro na demo gratuita: mcp_e2e_1798579769450@example.com",
+      "createdAt": "2026-12-29T21:29:29.552Z"
+    },
+    {
+      "id": "log_96abc33b356273c6",
+      "action": "lgpd_delete",
+      "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
+      "createdAt": "2026-12-29T19:03:59.283Z"
+    },
+    {
+      "id": "log_36483210448b06b5",
+      "userId": "usr_ed66559200b75ffe",
+      "action": "subscription_cancel",
+      "detail": "Renovação cancelada pelo cliente. Acesso mantido até 2027-01-28T19:03:59.261Z.",
+      "createdAt": "2026-12-29T19:03:59.266Z"
+    },
+    {
+      "id": "log_c1ac7d6842fe974d",
+      "userId": "usr_ed66559200b75ffe",
+      "action": "payment_confirmed",
+      "detail": "Pagamento sandbox pay_sbx_5fe0d6ad81058550 confirmado. Plano pro liberado preservando dados da demo.",
+      "createdAt": "2026-12-29T19:03:59.261Z"
+    },
+    {
+      "id": "log_b3dafcaab81fff85",
+      "userId": "usr_ed66559200b75ffe",
+      "action": "payment_created",
+      "detail": "Cobrança sandbox (PIX) criada para plano Profissional.",
+      "createdAt": "2026-12-29T19:03:59.256Z"
+    },
+    {
+      "id": "log_89d02f644d5c5c64",
+      "userId": "usr_ed66559200b75ffe",
+      "action": "post_published",
+      "detail": "Post post_e8e498e798bf2adb concluído (modo demonstração) em 1 conta(s). Arquivo original excluído.",
+      "createdAt": "2026-12-29T19:03:59.247Z"
+    },
+    {
+      "id": "log_a4bba623829f62f5",
+      "userId": "usr_ed66559200b75ffe",
+      "action": "batch_schedule",
+      "detail": "3 post(s) agendado(s) em lote.",
+      "createdAt": "2026-12-29T19:03:59.240Z"
+    },
+    {
+      "id": "log_dc8381cb71099f99",
+      "userId": "usr_ed66559200b75ffe",
+      "action": "media_upload",
+      "detail": "3 arquivo(s) salvo(s) com criptografia AES-256-GCM.",
+      "createdAt": "2026-12-29T19:03:59.234Z"
+    },
+    {
+      "id": "log_7404992134784069",
+      "userId": "usr_ed66559200b75ffe",
+      "action": "account_linked",
+      "detail": "Conta Instagram vinculada (modo demonstração).",
+      "createdAt": "2026-12-29T19:03:59.186Z"
+    },
+    {
+      "id": "log_8d0ed79608ea2de0",
+      "userId": "usr_ed66559200b75ffe",
+      "action": "user_register",
+      "detail": "Novo cadastro na demo gratuita: cliente_fix_1798571039038@test.local",
+      "createdAt": "2026-12-29T19:03:59.136Z"
+    },
+    {
+      "id": "log_8f535a584d112dce",
+      "action": "meta_deletion_request",
+      "detail": "Callback de exclusão Meta registrado (del_512c38a379576b29).",
+      "createdAt": "2026-12-29T19:03:59.034Z"
+    },
+    {
+      "id": "log_a3ee7a0fe708d05a",
+      "action": "lgpd_delete",
+      "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
+      "createdAt": "2026-12-29T18:32:09.164Z"
+    },
+    {
+      "id": "log_4a0d8b2d2d05c933",
+      "userId": "usr_d3ccb77d89161796",
+      "action": "payment_confirmed",
+      "detail": "Pagamento sandbox pay_sbx_b1ceb0f51b77f2c4 confirmado. Plano pro liberado.",
+      "createdAt": "2026-12-29T18:32:09.149Z"
+    },
+    {
+      "id": "log_667770d8c00f268d",
+      "userId": "usr_d3ccb77d89161796",
+      "action": "payment_created",
+      "detail": "Cobrança sandbox (PIX) criada para plano Profissional.",
+      "createdAt": "2026-12-29T18:32:09.141Z"
+    },
+    {
+      "id": "log_bb88f4d11e269878",
+      "userId": "usr_d3ccb77d89161796",
+      "action": "account_revoked",
+      "detail": "Conta Instagram (@estudioteste) desvinculada e token destruído.",
+      "createdAt": "2026-12-29T18:32:09.129Z"
+    },
+    {
+      "id": "log_6ec4d11269feb732",
+      "userId": "usr_d3ccb77d89161796",
+      "action": "post_error",
+      "detail": "Post post_757b81aba27e349e manteve arquivo original após erro (tentativa 1).",
+      "createdAt": "2026-12-29T18:32:09.120Z"
+    },
+    {
+      "id": "log_a5d810cb43d7e667",
+      "userId": "usr_d3ccb77d89161796",
+      "action": "post_published",
+      "detail": "Post post_0d6700316f921d67 publicado em 1 conta(s). Arquivo original excluído automaticamente.",
+      "createdAt": "2026-12-29T18:32:09.056Z"
+    },
+    {
+      "id": "log_c8f71741b7eb4347",
+      "userId": "usr_d3ccb77d89161796",
+      "action": "batch_schedule",
+      "detail": "5 post(s) agendado(s) em lote.",
+      "createdAt": "2026-12-29T18:32:09.040Z"
+    },
+    {
+      "id": "log_07df3634b134103f",
+      "userId": "usr_d3ccb77d89161796",
+      "action": "media_upload",
+      "detail": "5 arquivo(s) salvo(s) com criptografia AES-256-GCM.",
+      "createdAt": "2026-12-29T18:32:09.013Z"
+    },
+    {
+      "id": "log_27f8374238837886",
+      "userId": "usr_d3ccb77d89161796",
+      "action": "account_linked",
+      "detail": "Conta Instagram vinculada (modo demonstração).",
+      "createdAt": "2026-12-29T18:32:08.900Z"
+    },
+    {
+      "id": "log_3fac2dc547c11ef8",
+      "userId": "usr_d3ccb77d89161796",
+      "action": "user_register",
+      "detail": "Novo cadastro na demo gratuita: teste_e2e_1798569128775@avatix-test.local",
+      "createdAt": "2026-12-29T18:32:08.889Z"
+    }
+  ],
+  "adminSetupClaimed": false,
+  "processedWebhookIds": [],
+  "mcpKeys": [],
+  "mcpLogs": []
+}

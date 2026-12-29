@@ -1,0 +1,6 @@
+{
+  "name": "Avatix Post",
+  "description": "Agendamento em lote de fotos e vídeos nas suas redes sociais com exclusão automática de arquivos após publicação.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

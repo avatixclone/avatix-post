@@ -1,0 +1,1655 @@
+import 'dotenv/config';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'node:fs';
+import multer from 'multer';
+import path from 'node:path';
+import { createServer as createViteServer } from 'vite';
+import {
+  PROVIDER_META,
+  type AdminSnapshot,
+  type DashboardSnapshot,
+  type SocialProvider,
+} from './src/types.ts';
+import {
+  encryptBuffer,
+  encryptString,
+  hasPersistentKeys,
+  hashPassword,
+  newId,
+  signSessionToken,
+  timingSafeEqualString,
+  verifyPassword,
+  verifySessionToken,
+} from './server/crypto.ts';
+import { publishPostById, startScheduler } from './server/publisher.ts';
+import {
+  MCP_TOOLS,
+  generateMcpSecret,
+  handleMcpGet,
+  handleMcpJsonRpc,
+  resolveMcpEndpointUrl,
+} from './server/mcp.ts';
+import {
+  buildAuthorizationUrl,
+  consumeOAuthState,
+  exchangeCodeForTokens,
+  getCallbackUrl,
+} from './server/oauth.ts';
+import {
+  APP_TIMEZONE,
+  DATA_DIR,
+  MEDIA_DIR,
+  THUMBS_DIR,
+  addAuditLog,
+  computeStorageSummary,
+  computeUsageBreakdown,
+  countPostsInMonth,
+  countPostsThisMonth,
+  getDb,
+  getUserMediaDir,
+  getUserPlan,
+  getUserThumbsDir,
+  safeResolveInside,
+  saveDb,
+  toMonthKeyInSaoPaulo,
+  toPublicAccount,
+  toPublicMcpKey,
+  toPublicMedia,
+  toPublicPost,
+  toPublicUser,
+  type StoredAccount,
+  type StoredMcpKey,
+  type StoredMedia,
+  type StoredPost,
+  type StoredUser,
+} from './server/store.ts';
+
+const PORT = Number(process.env.PORT) || 3000;
+const SESSION_COOKIE = 'avatix_session';
+const ALLOWED_PROVIDERS: SocialProvider[] = [
+  'instagram',
+  'facebook',
+  'threads',
+  'tiktok',
+  'youtube',
+  'linkedin',
+  'google_drive',
+];
+const ALLOWED_IMAGE_MIMES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+const ALLOWED_VIDEO_MIMES = ['video/mp4', 'video/quicktime', 'video/webm'];
+const ALLOWED_MIMES = [...ALLOWED_IMAGE_MIMES, ...ALLOWED_VIDEO_MIMES];
+
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'comercial@avatix.com.br').trim().toLowerCase();
+
+interface AuthedRequest extends Request {
+  user?: StoredUser;
+  authSource?: 'bearer' | 'cookie';
+}
+
+function parseCookies(header?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    out[key] = decodeURIComponent(val);
+  }
+  return out;
+}
+
+function setSessionCookie(res: Response, token: string): void {
+  res.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=${72 * 3600}`,
+  );
+}
+
+function clearSessionCookie(res: Response): void {
+  res.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`,
+  );
+}
+
+function isSameOrigin(req: Request): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  if (req.headers['x-requested-with'] === 'AvatixPost') return true;
+  const host = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim();
+  if (!host) return false;
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
+}
+
+function extractUser(req: AuthedRequest): { user: StoredUser | null; source?: 'bearer' | 'cookie' } {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice(7).trim();
+    const claims = verifySessionToken(token);
+    if (!claims) return { user: null };
+    const found = getDb().users.find((u) => u.id === claims.uid) ?? null;
+    return { user: found, source: 'bearer' };
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE];
+  if (cookieToken) {
+    const claims = verifySessionToken(cookieToken);
+    if (!claims) return { user: null };
+    const found = getDb().users.find((u) => u.id === claims.uid) ?? null;
+    return { user: found, source: 'cookie' };
+  }
+  return { user: null };
+}
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const { user, source } = extractUser(req);
+  if (!user) {
+    res.status(401).json({ error: 'Sessão expirada ou não autenticada.' });
+    return;
+  }
+  if (
+    source === 'cookie' &&
+    ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
+    !isSameOrigin(req)
+  ) {
+    res.status(403).json({ error: 'Origem da requisição não autorizada.' });
+    return;
+  }
+  req.user = user;
+  req.authSource = source;
+  next();
+}
+
+function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
+  requireAuth(req, res, () => {
+    if (!req.user || req.user.role !== 'admin') {
+      res.status(403).json({ error: 'Acesso restrito à administração Avatix.' });
+      return;
+    }
+    next();
+  });
+}
+
+function getOauthStatus(): Record<SocialProvider, { configured: boolean; approvalRequired: boolean }> {
+  const metaOk = Boolean(process.env.META_APP_ID && process.env.META_APP_SECRET);
+  const tiktokOk = Boolean(process.env.TIKTOK_CLIENT_KEY && process.env.TIKTOK_CLIENT_SECRET);
+  const googleOk = Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
+  const linkedinOk = Boolean(process.env.LINKEDIN_CLIENT_ID && process.env.LINKEDIN_CLIENT_SECRET);
+  return {
+    instagram: { configured: metaOk, approvalRequired: true },
+    facebook: { configured: metaOk, approvalRequired: true },
+    threads: { configured: metaOk, approvalRequired: true },
+    tiktok: { configured: tiktokOk, approvalRequired: true },
+    youtube: { configured: googleOk, approvalRequired: true },
+    linkedin: { configured: linkedinOk, approvalRequired: true },
+    google_drive: { configured: googleOk, approvalRequired: true },
+  };
+}
+
+function buildFallbackThumbSvg(filename: string, mediaType: 'image' | 'video'): string {
+  const safeName = filename.replace(/[<>&"']/g, '').slice(0, 22) || 'Mídia';
+  const label = mediaType === 'video' ? 'VÍDEO' : 'FOTO';
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="240" viewBox="0 0 320 240">
+    <rect width="320" height="240" fill="#140B24"/>
+    <rect x="20" y="20" width="280" height="200" rx="16" fill="#2A164F"/>
+    <text x="160" y="108" fill="#A3E635" font-family="sans-serif" font-size="18" font-weight="700" text-anchor="middle">${label}</text>
+    <text x="160" y="140" fill="#FAFAFA" font-family="sans-serif" font-size="13" text-anchor="middle">${safeName}</text>
+  </svg>`;
+}
+
+function buildDashboardSnapshot(user: StoredUser): DashboardSnapshot {
+  const db = getDb();
+  const plan = getUserPlan(user);
+  const userMedia = db.media
+    .filter((m) => m.userId === user.id)
+    .sort((a, b) => a.orderIndex - b.orderIndex);
+  const mediaMap = new Map(userMedia.map((m) => [m.id, m]));
+  const userPosts = db.posts
+    .filter((p) => p.userId === user.id)
+    .sort((a, b) => new Date(a.scheduledAt).getTime() - new Date(b.scheduledAt).getTime());
+
+  const asaasEnv: 'sandbox' | 'production' =
+    process.env.ASAAS_ENV === 'production' ? 'production' : 'sandbox';
+  const asaasConfigured =
+    asaasEnv === 'production'
+      ? Boolean(process.env.ASAAS_PROD_API_KEY?.trim() || process.env.ASAAS_API_KEY?.trim())
+      : Boolean(process.env.ASAAS_SANDBOX_API_KEY?.trim() || process.env.ASAAS_API_KEY?.trim());
+  const usage = computeUsageBreakdown(user.id);
+
+  return {
+    user: toPublicUser(user),
+    plan,
+    plans: db.plans,
+    accounts: db.accounts.filter((a) => a.userId === user.id).map(toPublicAccount),
+    media: userMedia.map(toPublicMedia),
+    posts: userPosts.map((p) => toPublicPost(p, mediaMap)),
+    hashtags: db.hashtags.filter((h) => h.userId === user.id).map(({ id, name, tags }) => ({ id, name, tags })),
+    storage: computeStorageSummary(user.id, plan),
+    usage,
+    payments: db.payments
+      .filter((p) => p.userId === user.id)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
+    oauthStatus: getOauthStatus(),
+    oauthCallbackUrl: getCallbackUrl(),
+    asaasConfigured,
+    asaasEnv,
+    monthlyPostCount: usage.currentMonthCount,
+    mcpEndpointUrl: resolveMcpEndpointUrl(),
+    mcpKeys: db.mcpKeys
+      .filter((k) => k.userId === user.id)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .map(toPublicMcpKey),
+    mcpLogs: db.mcpLogs
+      .filter((l) => l.userId === user.id)
+      .slice(0, 60),
+  };
+}
+
+function buildAdminSnapshot(): AdminSnapshot {
+  const db = getDb();
+  const userMap = new Map(db.users.map((u) => [u.id, u]));
+  const planMap = new Map(db.plans.map((p) => [p.id, p]));
+
+  return {
+    users: db.users.map((u) => {
+      const plan = getUserPlan(u);
+      const storage = computeStorageSummary(u.id, plan);
+      const userPosts = db.posts.filter((p) => p.userId === u.id);
+      return {
+        ...toPublicUser(u),
+        accountsCount: db.accounts.filter((a) => a.userId === u.id && a.status !== 'revoked').length,
+        postsCount: userPosts.length,
+        failedPostsCount: userPosts.filter((p) => p.status === 'failed').length,
+        storageUsedBytes: storage.usedBytes,
+      };
+    }),
+    plans: db.plans,
+    payments: db.payments
+      .slice()
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .map((pay) => ({
+        ...pay,
+        userName: userMap.get(pay.userId)?.name ?? 'Cliente removido',
+        userEmail: userMap.get(pay.userId)?.email ?? '—',
+        planName: planMap.get(pay.planId)?.name ?? pay.planId,
+      })),
+    queue: db.posts
+      .slice()
+      .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
+      .slice(0, 100)
+      .map((p) => ({
+        id: p.id,
+        userEmail: userMap.get(p.userId)?.email ?? '—',
+        status: p.status,
+        scheduledAt: p.scheduledAt,
+        retryCount: p.retryCount,
+        lastError: p.lastError,
+        accountsCount: p.accountIds.length,
+        publishedAt: p.publishedAt,
+      })),
+    errors: db.posts
+      .filter((p) => p.status === 'failed' && p.lastError)
+      .map((p) => ({
+        id: p.id,
+        userEmail: userMap.get(p.userId)?.email ?? '—',
+        lastError: p.lastError || '',
+        retryCount: p.retryCount,
+        scheduledAt: p.scheduledAt,
+        updatedAt: p.updatedAt,
+      })),
+    auditLogs: db.auditLogs.slice(0, 80),
+  };
+}
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 80 * 1024 * 1024, // 80 MB per file
+    files: 100,
+  },
+  fileFilter: (_req, file, cb) => {
+    if (ALLOWED_MIMES.includes(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error(`Formato não suportado: ${file.mimetype}`));
+    }
+  },
+});
+
+async function bootstrapServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use((req, res, next) => {
+    if (process.env.NODE_ENV === 'production' && (req.secure || req.headers['x-forwarded-proto'] === 'https')) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
+  app.use(express.json({ limit: '25mb' }));
+
+  const keys = hasPersistentKeys();
+  if (!keys.session || !keys.encryption) {
+    console.warn(
+      '[Avatix Post] Usando chaves em memória para sessão/criptografia (configure SESSION_SECRET e TOKEN_ENCRYPTION_KEY em produção).',
+    );
+  }
+
+  // Ensure initial directories and DB exist
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  getDb();
+  startScheduler();
+
+  // ---- Public Routes ----
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, service: 'avatix-post' });
+  });
+
+  app.get('/api/public/plans', (_req, res) => {
+    const db = getDb();
+    res.json({
+      plans: db.plans,
+      oauthStatus: getOauthStatus(),
+      asaasConfigured: Boolean(process.env.ASAAS_API_KEY?.trim()),
+    });
+  });
+
+  app.get('/api/auth/admin-status', (_req, res) => {
+    const db = getDb();
+    res.json({
+      passcodeConfigured: Boolean(process.env.ADMIN_PASSCODE?.trim()),
+      claimed: db.adminSetupClaimed,
+    });
+  });
+
+  // ---- Auth Routes ----
+  app.post('/api/auth/register', (req, res) => {
+    const name = String(req.body?.name || '').trim().slice(0, 80);
+    const email = String(req.body?.email || '').trim().toLowerCase().slice(0, 120);
+    const password = String(req.body?.password || '');
+    const consent = Boolean(req.body?.lgpdConsent);
+
+    if (!name || name.length < 2) {
+      res.status(400).json({ error: 'Informe seu nome completo.' });
+      return;
+    }
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ error: 'Informe um e-mail válido.' });
+      return;
+    }
+    if (password.length < 8) {
+      res.status(400).json({ error: 'Use uma senha com pelo menos 8 caracteres.' });
+      return;
+    }
+    if (!consent) {
+      res.status(400).json({ error: 'É necessário aceitar os Termos de Uso e a Política de Privacidade (LGPD).' });
+      return;
+    }
+
+    const db = getDb();
+    if (db.users.some((u) => u.email === email)) {
+      res.status(409).json({ error: 'Este e-mail já está cadastrado. Faça login.' });
+      return;
+    }
+
+    const isInitialAdmin = email === ADMIN_EMAIL;
+    const now = new Date().toISOString();
+    const user: StoredUser = {
+      id: newId('usr'),
+      name,
+      email,
+      passwordHash: hashPassword(password),
+      role: isInitialAdmin ? 'admin' : 'user',
+      planId: 'free',
+      subscriptionStatus: 'demo',
+      createdAt: now,
+      lgpdConsentAt: now,
+    };
+
+    db.users.push(user);
+    // Starter saved hashtag group for faster onboarding
+    db.hashtags.push({
+      id: newId('ht'),
+      userId: user.id,
+      name: 'Pequeno negócio BR',
+      tags: '#pequenonegocio #empreendedorismo #novidades #dicas #brasil',
+    });
+    addAuditLog('user_register', `Novo cadastro na demo gratuita: ${email}`, user.id);
+    saveDb();
+
+    const token = signSessionToken({ uid: user.id, role: user.role });
+    setSessionCookie(res, token);
+    res.status(201).json({
+      token,
+      user: toPublicUser(user),
+      dashboard: buildDashboardSnapshot(user),
+    });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const db = getDb();
+    const user = db.users.find((u) => u.email === email);
+    if (!user || !verifyPassword(password, user.passwordHash)) {
+      res.status(401).json({ error: 'E-mail ou senha incorretos.' });
+      return;
+    }
+    const token = signSessionToken({ uid: user.id, role: user.role });
+    setSessionCookie(res, token);
+    res.json({
+      token,
+      user: toPublicUser(user),
+      dashboard: buildDashboardSnapshot(user),
+    });
+  });
+
+  app.post('/api/auth/logout', (_req, res) => {
+    clearSessionCookie(res);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/dashboard', requireAuth, (req: AuthedRequest, res) => {
+    res.json(buildDashboardSnapshot(req.user!));
+  });
+
+  // ---- Real OAuth 2.0 Authorization URL & Popup Callback ----
+  app.get('/api/oauth/:provider/url', requireAuth, (req: AuthedRequest, res) => {
+    const provider = String(req.params.provider || '') as SocialProvider;
+    if (!ALLOWED_PROVIDERS.includes(provider)) {
+      res.status(400).json({ error: 'Provedor OAuth inválido.' });
+      return;
+    }
+    const result = buildAuthorizationUrl({ provider, userId: req.user!.id });
+    if (!result.configured) {
+      res.json({ mode: 'demo', configured: false, redirectUri: result.redirectUri, reason: result.reason });
+      return;
+    }
+    if (result.nonce) {
+      res.setHeader(
+        'Set-Cookie',
+        `oauth_state_nonce=${encodeURIComponent(result.nonce)}; Path=/auth/callback; HttpOnly; Secure; SameSite=None; Max-Age=600`,
+      );
+    }
+    res.json({ mode: 'oauth', configured: true, url: result.url, redirectUri: result.redirectUri });
+  });
+
+  const handleOAuthCallback = async (req: Request, res: Response) => {
+    const state = String(req.query.state || '');
+    const code = String(req.query.code || '');
+    const oauthErr = String(req.query.error_description || req.query.error || '');
+    const cookies = parseCookies(req.headers.cookie);
+    const nonce = cookies.oauth_state_nonce || '';
+
+    res.setHeader(
+      'Set-Cookie',
+      'oauth_state_nonce=; Path=/auth/callback; HttpOnly; Secure; SameSite=None; Max-Age=0',
+    );
+
+    const renderHtml = (type: 'OAUTH_AUTH_SUCCESS' | 'OAUTH_AUTH_ERROR', message: string) => {
+      const safeMsg = message.replace(/[<>&"']/g, '');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(`<!doctype html><html lang="pt-BR"><body><script>
+        if (window.opener) {
+          window.opener.postMessage({ type: '${type}', message: '${safeMsg}' }, window.location.origin);
+          window.close();
+        } else {
+          window.location.href = '/';
+        }
+      </script><p style="font-family:sans-serif;padding:24px">${safeMsg}</p></body></html>`);
+    };
+
+    if (oauthErr) {
+      renderHtml('OAUTH_AUTH_ERROR', `Autorização recusada: ${oauthErr}`);
+      return;
+    }
+    const entry = consumeOAuthState(state, nonce);
+    if (!entry || !code) {
+      renderHtml('OAUTH_AUTH_ERROR', 'Estado OAuth inválido ou expirado. Tente novamente.');
+      return;
+    }
+
+    try {
+      const tokens = await exchangeCodeForTokens({
+        provider: entry.provider,
+        code,
+        redirectUri: entry.redirectUri,
+        codeVerifier: entry.codeVerifier,
+      });
+      const db = getDb();
+      const now = new Date();
+      const account: StoredAccount = {
+        id: newId('acc'),
+        userId: entry.userId,
+        provider: entry.provider,
+        handle: tokens.handle,
+        displayName: `${PROVIDER_META[entry.provider].shortName} (${tokens.handle})`,
+        status: 'active',
+        mode: 'oauth',
+        encryptedAccessToken: encryptString(tokens.accessToken),
+        encryptedRefreshToken: encryptString(tokens.refreshToken),
+        tokenExpiresAt: new Date(now.getTime() + tokens.expiresInSec * 1000).toISOString(),
+        rateLimitRemaining: PROVIDER_META[entry.provider].rateLimitPerDay,
+        lastCheckedAt: now.toISOString(),
+        createdAt: now.toISOString(),
+      };
+      db.accounts.push(account);
+      addAuditLog('account_oauth', `Conta ${PROVIDER_META[entry.provider].shortName} conectada via OAuth oficial.`, entry.userId);
+      saveDb();
+      renderHtml('OAUTH_AUTH_SUCCESS', 'Conta conectada com sucesso. Esta janela será fechada.');
+    } catch (err) {
+      res.status(400);
+      renderHtml('OAUTH_AUTH_ERROR', err instanceof Error ? err.message : 'Falha na troca OAuth.');
+    }
+  };
+
+  app.get('/auth/callback', (req, res) => { void handleOAuthCallback(req, res); });
+  app.get('/auth/callback/', (req, res) => { void handleOAuthCallback(req, res); });
+
+  app.post('/api/accounts/connect', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const plan = getUserPlan(user);
+    const provider = String(req.body?.provider || '') as SocialProvider;
+    const handleRaw = String(req.body?.handle || '').trim().slice(0, 60);
+    const displayName = String(req.body?.displayName || '').trim().slice(0, 80);
+
+    if (!ALLOWED_PROVIDERS.includes(provider)) {
+      res.status(400).json({ error: 'Rede social inválida.' });
+      return;
+    }
+
+    const activeSocialCount = db.accounts.filter(
+      (a) => a.userId === user.id && a.provider !== 'google_drive' && a.status !== 'revoked',
+    ).length;
+
+    if (provider !== 'google_drive' && activeSocialCount >= plan.maxAccounts) {
+      res.status(403).json({
+        error: `Seu plano ${plan.name} permite até ${plan.maxAccounts} conta(s) vinculada(s). Faça upgrade para vincular mais redes.`,
+      });
+      return;
+    }
+
+    const oauthInfo = getOauthStatus()[provider];
+    const cleanHandle = handleRaw
+      ? handleRaw.startsWith('@')
+        ? handleRaw
+        : `@${handleRaw}`
+      : `@${user.name.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 14) || 'minhamarca'}`;
+
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + 60 * 24 * 60 * 60 * 1000).toISOString();
+
+    const account: StoredAccount = {
+      id: newId('acc'),
+      userId: user.id,
+      provider,
+      handle: cleanHandle,
+      displayName: displayName || `${PROVIDER_META[provider].shortName} de ${user.name}`,
+      status: 'active',
+      mode: oauthInfo.configured ? 'oauth' : 'demo',
+      encryptedAccessToken: encryptString(`avatix_token_${provider}_${newId()}`),
+      encryptedRefreshToken: encryptString(`avatix_refresh_${provider}_${newId()}`),
+      tokenExpiresAt: expiresAt,
+      rateLimitRemaining: PROVIDER_META[provider].rateLimitPerDay,
+      lastCheckedAt: now.toISOString(),
+      createdAt: now.toISOString(),
+    };
+
+    db.accounts.push(account);
+    addAuditLog(
+      'account_linked',
+      `Conta ${PROVIDER_META[provider].shortName} vinculada (${account.mode === 'demo' ? 'modo demonstração' : 'OAuth'}).`,
+      user.id,
+    );
+    saveDb();
+
+    res.status(201).json({ account: toPublicAccount(account), dashboard: buildDashboardSnapshot(user) });
+  });
+
+  app.post('/api/accounts/:id/refresh', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const account = db.accounts.find((a) => a.id === req.params.id && a.userId === user.id);
+    if (!account) {
+      res.status(404).json({ error: 'Conta vinculada não encontrada.' });
+      return;
+    }
+    account.encryptedAccessToken = encryptString(`avatix_renewed_${account.provider}_${newId()}`);
+    account.tokenExpiresAt = new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString();
+    account.status = 'active';
+    account.lastCheckedAt = new Date().toISOString();
+    addAuditLog('account_refreshed', `Token renovado automaticamente para ${PROVIDER_META[account.provider].shortName}.`, user.id);
+    saveDb();
+    res.json({ account: toPublicAccount(account), dashboard: buildDashboardSnapshot(user) });
+  });
+
+  app.post('/api/accounts/:id/simulate-expiry', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const account = db.accounts.find((a) => a.id === req.params.id && a.userId === user.id);
+    if (!account) {
+      res.status(404).json({ error: 'Conta não encontrada.' });
+      return;
+    }
+    account.status = req.body?.expired ? 'expired' : 'expiring_soon';
+    account.tokenExpiresAt = req.body?.expired
+      ? new Date(Date.now() - 3600_000).toISOString()
+      : new Date(Date.now() + 48 * 3600_000).toISOString();
+    account.lastCheckedAt = new Date().toISOString();
+    saveDb();
+    res.json({ account: toPublicAccount(account), dashboard: buildDashboardSnapshot(user) });
+  });
+
+  app.delete('/api/accounts/:id', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const idx = db.accounts.findIndex((a) => a.id === req.params.id && a.userId === user.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Conta vinculada não encontrada.' });
+      return;
+    }
+    const [removed] = db.accounts.splice(idx, 1);
+    // Remove accountId from scheduled posts so nothing breaks silently
+    for (const post of db.posts) {
+      if (post.userId === user.id) {
+        post.accountIds = post.accountIds.filter((id) => id !== removed.id);
+      }
+    }
+    addAuditLog(
+      'account_revoked',
+      `Conta ${PROVIDER_META[removed.provider].shortName} (${removed.handle}) desvinculada e token destruído.`,
+      user.id,
+    );
+    saveDb();
+    res.json({ ok: true, dashboard: buildDashboardSnapshot(user) });
+  });
+
+  // ---- Media Upload (Isolated, Encrypted per Client) ----
+  app.post('/api/media/upload', requireAuth, (req: AuthedRequest, res) => {
+    upload.array('files', 100)(req, res, (err) => {
+      if (err) {
+        res.status(400).json({ error: err.message || 'Falha ao receber arquivos.' });
+        return;
+      }
+      const user = req.user!;
+      const db = getDb();
+      const plan = getUserPlan(user);
+      const files = (req.files as Express.Multer.File[]) || [];
+      if (files.length === 0) {
+        res.status(400).json({ error: 'Nenhum arquivo enviado.' });
+        return;
+      }
+
+      const rawThumbs = req.body?.thumbnails;
+      let thumbsArray: string[] = [];
+      if (typeof rawThumbs === 'string') {
+        try {
+          const parsed = JSON.parse(rawThumbs);
+          if (Array.isArray(parsed)) thumbsArray = parsed;
+        } catch {
+          thumbsArray = [];
+        }
+      }
+
+      const rawMetas = req.body?.metas;
+      let metasArray: Array<{ width?: number; height?: number; durationSec?: number; aspectRatioLabel?: string; isVertical916?: boolean }> = [];
+      if (typeof rawMetas === 'string') {
+        try {
+          const parsed = JSON.parse(rawMetas);
+          if (Array.isArray(parsed)) metasArray = parsed;
+        } catch {
+          metasArray = [];
+        }
+      }
+
+      const currentStorage = computeStorageSummary(user.id, plan);
+      const incomingBytes = files.reduce((sum, f) => sum + f.size, 0);
+      if (currentStorage.usedBytes + incomingBytes > currentStorage.limitBytes) {
+        res.status(403).json({
+          error: `Espaço insuficiente no plano ${plan.name}. Libere espaço aguardando publicações automáticas ou faça upgrade.`,
+        });
+        return;
+      }
+
+      const userMediaDir = getUserMediaDir(user.id);
+      const userThumbsDir = getUserThumbsDir(user.id);
+      const maxOrder = db.media
+        .filter((m) => m.userId === user.id)
+        .reduce((max, m) => Math.max(max, m.orderIndex), -1);
+
+      const created: StoredMedia[] = [];
+      files.forEach((file, i) => {
+        const mediaId = newId('med');
+        const mediaType: 'image' | 'video' = file.mimetype.startsWith('video/') ? 'video' : 'image';
+        const safeFilename = path.basename(file.originalname || `${mediaType}_${i + 1}`).slice(0, 120);
+
+        // Encrypt original file before writing to disk
+        const encRelative = path.join(user.id, `${mediaId}.enc`);
+        const encAbsolute = safeResolveInside(MEDIA_DIR, encRelative);
+        fs.mkdirSync(userMediaDir, { recursive: true });
+        fs.writeFileSync(encAbsolute, encryptBuffer(file.buffer));
+
+        // Save compact thumbnail separately (retained after original deletion!)
+        let thumbExt = 'svg';
+        let thumbBuffer: Buffer;
+        const candidateThumb = thumbsArray[i];
+        if (typeof candidateThumb === 'string' && candidateThumb.startsWith('data:image/jpeg;base64,')) {
+          thumbExt = 'jpg';
+          thumbBuffer = Buffer.from(candidateThumb.replace('data:image/jpeg;base64,', ''), 'base64');
+        } else if (ALLOWED_IMAGE_MIMES.includes(file.mimetype) && file.size <= 4 * 1024 * 1024) {
+          thumbExt = file.mimetype === 'image/png' ? 'png' : 'jpg';
+          thumbBuffer = file.buffer;
+        } else {
+          thumbExt = 'svg';
+          thumbBuffer = Buffer.from(buildFallbackThumbSvg(safeFilename, mediaType), 'utf8');
+        }
+
+        const thumbRelative = path.join(user.id, `${mediaId}.${thumbExt}`);
+        const thumbAbsolute = safeResolveInside(THUMBS_DIR, thumbRelative);
+        fs.mkdirSync(userThumbsDir, { recursive: true });
+        fs.writeFileSync(thumbAbsolute, thumbBuffer);
+
+        const metaInfo = metasArray[i] || {};
+        const item: StoredMedia = {
+          id: mediaId,
+          userId: user.id,
+          filename: safeFilename,
+          mimeType: file.mimetype,
+          mediaType,
+          originalSizeBytes: file.size,
+          thumbSizeBytes: thumbBuffer.length,
+          source: 'upload',
+          deleteFromDriveOnPublish: false,
+          encryptedFilePath: encRelative,
+          thumbPath: thumbRelative,
+          width: typeof metaInfo.width === 'number' ? metaInfo.width : undefined,
+          height: typeof metaInfo.height === 'number' ? metaInfo.height : undefined,
+          aspectRatioLabel: typeof metaInfo.aspectRatioLabel === 'string' ? metaInfo.aspectRatioLabel.slice(0, 20) : undefined,
+          isVertical916: typeof metaInfo.isVertical916 === 'boolean' ? metaInfo.isVertical916 : undefined,
+          durationSec: typeof metaInfo.durationSec === 'number' ? metaInfo.durationSec : undefined,
+          orderIndex: maxOrder + 1 + i,
+          createdAt: new Date().toISOString(),
+        };
+        db.media.push(item);
+        created.push(item);
+      });
+
+      addAuditLog('media_upload', `${created.length} arquivo(s) salvo(s) com criptografia AES-256-GCM.`, user.id);
+      saveDb();
+      res.status(201).json({
+        uploaded: created.map(toPublicMedia),
+        dashboard: buildDashboardSnapshot(user),
+      });
+    });
+  });
+
+  // Google Drive sample folder import (clearly marked demo until Google OAuth is verified)
+  app.post('/api/media/import-drive', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const deleteFromDrive = Boolean(req.body?.deleteFromDriveOnPublish);
+    const folderName = String(req.body?.folderName || 'Posts do Mês').trim().slice(0, 60);
+    const sampleItems = [
+      {
+        name: `${folderName} — Café Especial.jpg`,
+        assetFile: 'sample_post_cafe_1798568840259.jpg',
+        driveId: 'drv_demo_cafe_01',
+      },
+      {
+        name: `${folderName} — Linha Botânica.jpg`,
+        assetFile: 'sample_post_produto_1798568841947.jpg',
+        driveId: 'drv_demo_botanica_02',
+      },
+      {
+        name: `${folderName} — Bastidores Estúdio.jpg`,
+        assetFile: 'sample_post_estudio_1798568841896.jpg',
+        driveId: 'drv_demo_estudio_03',
+      },
+    ];
+
+    const userMediaDir = getUserMediaDir(user.id);
+    const userThumbsDir = getUserThumbsDir(user.id);
+    const maxOrder = db.media
+      .filter((m) => m.userId === user.id)
+      .reduce((max, m) => Math.max(max, m.orderIndex), -1);
+
+    const created: StoredMedia[] = [];
+    sampleItems.forEach((sample, i) => {
+      const assetPath = safeResolveInside(path.resolve(process.cwd(), 'src/assets/images'), sample.assetFile);
+      const rawBuf = fs.existsSync(assetPath)
+        ? fs.readFileSync(assetPath)
+        : Buffer.from(buildFallbackThumbSvg(sample.name, 'image'), 'utf8');
+
+      const mediaId = newId('med');
+      const encRelative = path.join(user.id, `${mediaId}.enc`);
+      fs.mkdirSync(userMediaDir, { recursive: true });
+      fs.writeFileSync(safeResolveInside(MEDIA_DIR, encRelative), encryptBuffer(rawBuf));
+
+      const ext = fs.existsSync(assetPath) ? 'jpg' : 'svg';
+      const thumbRelative = path.join(user.id, `${mediaId}.${ext}`);
+      fs.mkdirSync(userThumbsDir, { recursive: true });
+      fs.writeFileSync(safeResolveInside(THUMBS_DIR, thumbRelative), rawBuf);
+
+      const item: StoredMedia = {
+        id: mediaId,
+        userId: user.id,
+        filename: sample.name,
+        mimeType: ext === 'jpg' ? 'image/jpeg' : 'image/svg+xml',
+        mediaType: 'image',
+        originalSizeBytes: rawBuf.length,
+        thumbSizeBytes: Math.min(rawBuf.length, 48 * 1024),
+        source: 'google_drive',
+        driveFileId: sample.driveId,
+        deleteFromDriveOnPublish: deleteFromDrive,
+        encryptedFilePath: encRelative,
+        thumbPath: thumbRelative,
+        orderIndex: maxOrder + 1 + i,
+        createdAt: new Date().toISOString(),
+      };
+      db.media.push(item);
+      created.push(item);
+    });
+
+    addAuditLog(
+      'drive_import',
+      `${created.length} mídia(s) importada(s) da pasta "${folderName}" (apagar do Drive: ${deleteFromDrive ? 'SIM' : 'NÃO'}).`,
+      user.id,
+    );
+    saveDb();
+    res.status(201).json({
+      imported: created.map(toPublicMedia),
+      dashboard: buildDashboardSnapshot(user),
+    });
+  });
+
+  app.get('/api/media/:id/thumb', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const media = db.media.find((m) => m.id === req.params.id && m.userId === user.id);
+    if (!media) {
+      res.status(404).end();
+      return;
+    }
+    try {
+      const resolved = safeResolveInside(THUMBS_DIR, media.thumbPath);
+      if (!fs.existsSync(resolved)) {
+        res.status(404).end();
+        return;
+      }
+      const ext = path.extname(resolved).toLowerCase();
+      const contentType =
+        ext === '.png' ? 'image/png' : ext === '.svg' ? 'image/svg+xml' : 'image/jpeg';
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      fs.createReadStream(resolved).pipe(res);
+    } catch {
+      res.status(404).end();
+    }
+  });
+
+  app.post('/api/media/reorder', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const orderedIds = Array.isArray(req.body?.orderedIds) ? (req.body.orderedIds as string[]) : [];
+    const db = getDb();
+    orderedIds.forEach((id, idx) => {
+      const item = db.media.find((m) => m.id === id && m.userId === user.id);
+      if (item) item.orderIndex = idx;
+    });
+    saveDb();
+    res.json({ ok: true, dashboard: buildDashboardSnapshot(user) });
+  });
+
+  app.delete('/api/media/:id', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const idx = db.media.findIndex((m) => m.id === req.params.id && m.userId === user.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Mídia não encontrada.' });
+      return;
+    }
+    const [media] = db.media.splice(idx, 1);
+    if (media.encryptedFilePath) {
+      try {
+        const p = safeResolveInside(MEDIA_DIR, media.encryptedFilePath);
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      const t = safeResolveInside(THUMBS_DIR, media.thumbPath);
+      if (fs.existsSync(t)) fs.unlinkSync(t);
+    } catch {
+      // ignore
+    }
+    db.posts = db.posts.filter((p) => !(p.userId === user.id && p.mediaId === media.id && p.status !== 'published'));
+    saveDb();
+    res.json({ ok: true, dashboard: buildDashboardSnapshot(user) });
+  });
+
+  // ---- Saved Hashtags ----
+  app.post('/api/hashtags', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const name = String(req.body?.name || '').trim().slice(0, 40);
+    const tags = String(req.body?.tags || '').trim().slice(0, 400);
+    if (!name || !tags) {
+      res.status(400).json({ error: 'Informe o nome do grupo e as hashtags.' });
+      return;
+    }
+    const db = getDb();
+    db.hashtags.push({ id: newId('ht'), userId: user.id, name, tags });
+    saveDb();
+    res.status(201).json({ dashboard: buildDashboardSnapshot(user) });
+  });
+
+  app.delete('/api/hashtags/:id', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    db.hashtags = db.hashtags.filter((h) => !(h.id === req.params.id && h.userId === user.id));
+    saveDb();
+    res.json({ dashboard: buildDashboardSnapshot(user) });
+  });
+
+  // ---- Posts Batch Scheduling & Queue ----
+  app.post('/api/posts/batch', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const plan = getUserPlan(user);
+    const items = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (items.length === 0) {
+      res.status(400).json({ error: 'Nenhum post enviado para agendamento.' });
+      return;
+    }
+
+    // Count posts inside each scheduled month (America/Sao_Paulo), never mixing future months into current month!
+    const incomingByMonth = new Map<string, number>();
+    for (const raw of items) {
+      const scheduledIso = raw?.scheduledAt && !Number.isNaN(Date.parse(String(raw.scheduledAt)))
+        ? new Date(String(raw.scheduledAt)).toISOString()
+        : new Date(Date.now() + 3600_000).toISOString();
+      const mk = toMonthKeyInSaoPaulo(scheduledIso);
+      incomingByMonth.set(mk, (incomingByMonth.get(mk) ?? 0) + 1);
+    }
+    for (const [mk, addCount] of incomingByMonth.entries()) {
+      const existing = countPostsInMonth(user.id, mk);
+      if (existing + addCount > plan.maxPostsPerMonth) {
+        res.status(403).json({
+          error: `Seu plano ${plan.name} permite até ${plan.maxPostsPerMonth} posts em ${mk} (fuso ${APP_TIMEZONE}). Você já tem ${existing} agendado(s) nesse mês.`,
+        });
+        return;
+      }
+    }
+
+    const created: StoredPost[] = [];
+    const nowIso = new Date().toISOString();
+    for (const raw of items) {
+      const mediaId = String(raw?.mediaId || '');
+      const mediaExists = db.media.some((m) => m.id === mediaId && m.userId === user.id);
+      if (!mediaExists) continue;
+
+      const scheduledAt = raw?.scheduledAt && !Number.isNaN(Date.parse(String(raw.scheduledAt)))
+        ? new Date(String(raw.scheduledAt)).toISOString()
+        : new Date(Date.now() + 3600_000).toISOString();
+
+      const validAccountIds = Array.isArray(raw?.accountIds)
+        ? (raw.accountIds as string[]).filter((id) =>
+            db.accounts.some((a) => a.id === id && a.userId === user.id && a.provider !== 'google_drive'),
+          )
+        : [];
+
+      const post: StoredPost = {
+        id: newId('post'),
+        userId: user.id,
+        mediaId,
+        status: validAccountIds.length > 0 ? 'scheduled' : 'draft',
+        scheduledAt,
+        baseCaption: String(raw?.baseCaption || '').slice(0, 2200),
+        networkCaptions: typeof raw?.networkCaptions === 'object' && raw.networkCaptions ? raw.networkCaptions : {},
+        accountIds: validAccountIds,
+        aiGenerated: Boolean(raw?.aiGenerated),
+        hashtags: Array.isArray(raw?.hashtags) ? raw.hashtags.map(String).slice(0, 30) : [],
+        retryCount: 0,
+        maxRetries: 3,
+        simulateError: Boolean(raw?.simulateError),
+        results: [],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      db.posts.push(post);
+      created.push(post);
+    }
+
+    addAuditLog('batch_schedule', `${created.length} post(s) agendado(s) em lote.`, user.id);
+    saveDb();
+    res.status(201).json({ count: created.length, dashboard: buildDashboardSnapshot(user) });
+  });
+
+  app.patch('/api/posts/:id', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const post = db.posts.find((p) => p.id === req.params.id && p.userId === user.id);
+    if (!post) {
+      res.status(404).json({ error: 'Post não encontrado.' });
+      return;
+    }
+
+    if (typeof req.body?.baseCaption === 'string') {
+      post.baseCaption = req.body.baseCaption.slice(0, 2200);
+    }
+    if (typeof req.body?.networkCaptions === 'object' && req.body.networkCaptions !== null) {
+      post.networkCaptions = req.body.networkCaptions as Record<string, string>;
+    }
+    if (typeof req.body?.scheduledAt === 'string' && !Number.isNaN(Date.parse(req.body.scheduledAt))) {
+      post.scheduledAt = new Date(req.body.scheduledAt).toISOString();
+    }
+    if (Array.isArray(req.body?.accountIds)) {
+      post.accountIds = (req.body.accountIds as string[]).filter((id) =>
+        db.accounts.some((a) => a.id === id && a.userId === user.id && a.provider !== 'google_drive'),
+      );
+    }
+    if (typeof req.body?.aiGenerated === 'boolean') {
+      post.aiGenerated = req.body.aiGenerated;
+    }
+    if (typeof req.body?.simulateError === 'boolean') {
+      post.simulateError = req.body.simulateError;
+    }
+    if (Array.isArray(req.body?.hashtags)) {
+      post.hashtags = (req.body.hashtags as string[]).map(String).slice(0, 30);
+    }
+    if (req.body?.status === 'paused' || req.body?.status === 'scheduled' || req.body?.status === 'draft') {
+      if (post.status !== 'published') {
+        post.status = req.body.status;
+      }
+    }
+    post.updatedAt = new Date().toISOString();
+    saveDb();
+    res.json({ dashboard: buildDashboardSnapshot(user) });
+  });
+
+  app.post('/api/posts/:id/duplicate', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const source = db.posts.find((p) => p.id === req.params.id && p.userId === user.id);
+    if (!source) {
+      res.status(404).json({ error: 'Post não encontrado.' });
+      return;
+    }
+    const plan = getUserPlan(user);
+    const nextDate = new Date(new Date(source.scheduledAt).getTime() + 24 * 60 * 60 * 1000).toISOString();
+    const nextMonthKey = toMonthKeyInSaoPaulo(nextDate);
+    if (countPostsInMonth(user.id, nextMonthKey) >= plan.maxPostsPerMonth) {
+      res.status(403).json({
+        error: `Limite de ${plan.maxPostsPerMonth} posts atingido em ${nextMonthKey} (${APP_TIMEZONE}).`,
+      });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    db.posts.push({
+      ...source,
+      id: newId('post'),
+      status: source.accountIds.length > 0 ? 'scheduled' : 'draft',
+      scheduledAt: nextDate,
+      retryCount: 0,
+      lastError: undefined,
+      nextRetryAt: undefined,
+      publishedAt: undefined,
+      results: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+    saveDb();
+    res.status(201).json({ dashboard: buildDashboardSnapshot(user) });
+  });
+
+  app.post('/api/posts/:id/publish-now', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const post = db.posts.find((p) => p.id === req.params.id && p.userId === user.id);
+    if (!post) {
+      res.status(404).json({ error: 'Post não encontrado.' });
+      return;
+    }
+    if (typeof req.body?.simulateError === 'boolean') {
+      post.simulateError = req.body.simulateError;
+      saveDb();
+    }
+    const updated = publishPostById(post.id, { force: true });
+    res.json({ post: updated, dashboard: buildDashboardSnapshot(user) });
+  });
+
+  app.delete('/api/posts/:id', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    db.posts = db.posts.filter((p) => !(p.id === req.params.id && p.userId === user.id));
+    saveDb();
+    res.json({ ok: true, dashboard: buildDashboardSnapshot(user) });
+  });
+
+  // ---- Asaas Sandbox / Production Billing ----
+  app.post('/api/payments/checkout', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const planId = String(req.body?.planId || '');
+    const method: 'PIX' | 'CREDIT_CARD' = req.body?.method === 'CREDIT_CARD' ? 'CREDIT_CARD' : 'PIX';
+    const plan = db.plans.find((p) => p.id === planId && !p.isDemo);
+    if (!plan) {
+      res.status(400).json({ error: 'Selecione um plano pago válido.' });
+      return;
+    }
+
+    const env: 'sandbox' | 'production' =
+      process.env.ASAAS_ENV === 'production' ? 'production' : 'sandbox';
+    const asaasKey =
+      env === 'production'
+        ? (process.env.ASAAS_PROD_API_KEY?.trim() || process.env.ASAAS_API_KEY?.trim() || '')
+        : (process.env.ASAAS_SANDBOX_API_KEY?.trim() || process.env.ASAAS_API_KEY?.trim() || '');
+    const baseUrl = env === 'production' ? 'https://api.asaas.com/v3' : 'https://sandbox.asaas.com/api/v3';
+
+    const paymentId = newId('pay');
+    let asaasPaymentId = `pay_sbx_${paymentId.replace('pay_', '')}`;
+    let pixCopyPaste: string | undefined;
+    let invoiceUrl: string | undefined;
+
+    if (asaasKey) {
+      try {
+        // Real Asaas API call when key is configured in server secrets
+        const custRes = await fetch(`${baseUrl}/customers`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', access_token: asaasKey },
+          body: JSON.stringify({ name: user.name, email: user.email }),
+        });
+        const custData = (await custRes.json()) as { id?: string };
+        if (custData.id) {
+          user.asaasCustomerId = custData.id;
+          const dueDate = new Date(Date.now() + 2 * 86400_000).toISOString().slice(0, 10);
+          const chargeRes = await fetch(`${baseUrl}/payments`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', access_token: asaasKey },
+            body: JSON.stringify({
+              customer: custData.id,
+              billingType: method,
+              value: Number((plan.priceMonthlyCents / 100).toFixed(2)),
+              dueDate,
+              description: `Avatix Post — Plano ${plan.name}`,
+              externalReference: paymentId,
+            }),
+          });
+          const chargeData = (await chargeRes.json()) as { id?: string; invoiceUrl?: string };
+          if (chargeData.id) {
+            asaasPaymentId = chargeData.id;
+            invoiceUrl = chargeData.invoiceUrl;
+            if (method === 'PIX') {
+              const pixRes = await fetch(`${baseUrl}/payments/${chargeData.id}/pixQrCode`, {
+                headers: { access_token: asaasKey },
+              });
+              const pixData = (await pixRes.json()) as { payload?: string };
+              pixCopyPaste = pixData.payload;
+            }
+          }
+        }
+      } catch {
+        // Fall back safely to local sandbox checkout record if network unavailable
+      }
+    }
+
+    if (method === 'PIX' && !pixCopyPaste) {
+      pixCopyPaste = `00020126580014BR.GOV.BCB.PIX0136avatix-sandbox-${paymentId}5204000053039865405${(
+        plan.priceMonthlyCents / 100
+      ).toFixed(2)}5802BR5911AVATIX POST6009SAO PAULO62070503***6304ABCD`;
+    }
+
+    const payment = {
+      id: paymentId,
+      userId: user.id,
+      planId: plan.id,
+      method,
+      status: 'PENDING' as const,
+      amountCents: plan.priceMonthlyCents,
+      asaasPaymentId,
+      pixCopyPaste,
+      invoiceUrl,
+      environment: env as 'sandbox' | 'production',
+      createdAt: new Date().toISOString(),
+    };
+
+    db.payments.push(payment);
+    addAuditLog('payment_created', `Cobrança ${env} (${method}) criada para plano ${plan.name}.`, user.id);
+    saveDb();
+
+    res.status(201).json({ payment, dashboard: buildDashboardSnapshot(user) });
+  });
+
+  app.post('/api/payments/:id/confirm-sandbox', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const payment = db.payments.find((p) => p.id === req.params.id && p.userId === user.id);
+    if (!payment) {
+      res.status(404).json({ error: 'Cobrança não encontrada.' });
+      return;
+    }
+    if (payment.environment !== 'sandbox') {
+      res.status(403).json({ error: 'Confirmação direta permitida apenas em ambiente sandbox.' });
+      return;
+    }
+    payment.status = 'CONFIRMED';
+    payment.paidAt = new Date().toISOString();
+    user.planId = payment.planId;
+    user.subscriptionStatus = 'active';
+    user.cancelAtPeriodEnd = false;
+    user.accessUntil = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    addAuditLog('payment_confirmed', `Pagamento sandbox ${payment.asaasPaymentId} confirmado. Plano ${payment.planId} liberado preservando dados da demo.`, user.id);
+    saveDb();
+    res.json({ payment, dashboard: buildDashboardSnapshot(user) });
+  });
+
+  app.post('/api/subscription/cancel', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    if (user.planId === 'free' || user.subscriptionStatus !== 'active') {
+      res.status(400).json({ error: 'Você não possui assinatura paga ativa para cancelar.' });
+      return;
+    }
+    user.cancelAtPeriodEnd = true;
+    if (!user.accessUntil) {
+      user.accessUntil = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    }
+    addAuditLog(
+      'subscription_cancel',
+      `Renovação cancelada pelo cliente. Acesso mantido até ${user.accessUntil}.`,
+      user.id,
+    );
+    saveDb();
+    res.json({ ok: true, dashboard: buildDashboardSnapshot(user) });
+  });
+
+  app.post('/api/webhooks/asaas', (req, res) => {
+    const expectedToken = process.env.ASAAS_WEBHOOK_TOKEN?.trim();
+    const providedToken = String(req.headers['asaas-access-token'] || '');
+    if (!expectedToken || !timingSafeEqualString(providedToken, expectedToken)) {
+      res.status(401).json({ error: 'Webhook token inválido.' });
+      return;
+    }
+    const db = getDb();
+    const asaasId = String(req.body?.payment?.id || '');
+    const event = String(req.body?.event || '');
+    const eventKey = `${event}:${asaasId}`;
+
+    // Idempotency: process each payment event exactly once
+    if (asaasId && db.processedWebhookIds.includes(eventKey)) {
+      res.json({ received: true, duplicate: true });
+      return;
+    }
+
+    const payment = db.payments.find((p) => p.asaasPaymentId === asaasId);
+    if (payment && (event === 'PAYMENT_CONFIRMED' || event === 'PAYMENT_RECEIVED')) {
+      if (payment.status !== 'CONFIRMED') {
+        payment.status = 'CONFIRMED';
+        payment.paidAt = new Date().toISOString();
+        const user = db.users.find((u) => u.id === payment.userId);
+        if (user) {
+          user.planId = payment.planId;
+          user.subscriptionStatus = 'active';
+          user.cancelAtPeriodEnd = false;
+          user.accessUntil = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+          addAuditLog('webhook_asaas', `Webhook Asaas confirmou pagamento ${asaasId} (única vez).`, user.id);
+        }
+      }
+      db.processedWebhookIds.push(eventKey);
+      if (db.processedWebhookIds.length > 500) {
+        db.processedWebhookIds = db.processedWebhookIds.slice(-500);
+      }
+      saveDb();
+    }
+    res.json({ received: true });
+  });
+
+  // Meta Data Deletion Callback (required for Meta App Review)
+  app.post('/api/webhooks/meta-data-deletion', (_req, res) => {
+    const code = newId('del');
+    const baseUrl = (process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL')
+      ? process.env.APP_URL.replace(/\/+$/, '')
+      : 'https://post.avatix.com.br';
+    addAuditLog('meta_deletion_request', `Callback de exclusão Meta registrado (${code}).`);
+    saveDb();
+    res.json({
+      url: `${baseUrl}/exclusao-de-dados?code=${code}`,
+      confirmation_code: code,
+    });
+  });
+
+  // ---- LGPD Export & Account Deletion ----
+  app.get('/api/lgpd/export', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const snap = buildDashboardSnapshot(user);
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      controller: 'Avatix Post (post.avatix.com.br)',
+      note: 'Tokens OAuth criptografados e senhas nunca são incluídos na exportação.',
+      user: snap.user,
+      plan: snap.plan,
+      linkedAccounts: snap.accounts,
+      mediaMetadata: snap.media,
+      posts: snap.posts,
+      hashtags: snap.hashtags,
+      payments: snap.payments,
+    };
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="avatix-post-lgpd-${user.id}.json"`);
+    res.send(JSON.stringify(payload, null, 2));
+  });
+
+  app.delete('/api/lgpd/account', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+
+    // Remove isolated client media and thumbnail directories
+    try {
+      const mDir = safeResolveInside(MEDIA_DIR, user.id);
+      if (fs.existsSync(mDir)) fs.rmSync(mDir, { recursive: true, force: true });
+      const tDir = safeResolveInside(THUMBS_DIR, user.id);
+      if (fs.existsSync(tDir)) fs.rmSync(tDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+
+    db.accounts = db.accounts.filter((a) => a.userId !== user.id);
+    db.media = db.media.filter((m) => m.userId !== user.id);
+    db.posts = db.posts.filter((p) => p.userId !== user.id);
+    db.hashtags = db.hashtags.filter((h) => h.userId !== user.id);
+    db.payments = db.payments.filter((p) => p.userId !== user.id);
+    db.mcpKeys = db.mcpKeys.filter((k) => k.userId !== user.id);
+    db.mcpLogs = db.mcpLogs.filter((l) => l.userId !== user.id);
+    db.users = db.users.filter((u) => u.id !== user.id);
+    addAuditLog('lgpd_delete', 'Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.');
+    saveDb();
+    clearSessionCookie(res);
+    res.json({ ok: true });
+  });
+
+  // ---- Assistentes de IA (MCP) — Config & Official MCP JSON-RPC Server ----
+  app.get('/api/mcp/config', requireAuth, (req: AuthedRequest, res) => {
+    res.json({
+      endpointUrl: resolveMcpEndpointUrl(req),
+      dashboard: buildDashboardSnapshot(req.user!),
+      toolsCount: MCP_TOOLS.length,
+    });
+  });
+
+  app.post('/api/mcp/keys', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const label = String(req.body?.label || 'Chave Muse').trim().slice(0, 60) || 'Chave Muse';
+    const assistantName =
+      String(req.body?.assistantName || 'Muse').trim().slice(0, 50) || 'Muse';
+
+    const requestedScopes = Array.isArray(req.body?.scopes)
+      ? (req.body.scopes as string[])
+      : ['read', 'schedule'];
+    const scopes: Array<'read' | 'schedule' | 'publish_now'> = ['read'];
+    if (requestedScopes.includes('schedule')) scopes.push('schedule');
+    if (requestedScopes.includes('publish_now')) scopes.push('publish_now');
+
+    const activeKeysCount = db.mcpKeys.filter((k) => k.userId === user.id && !k.revokedAt).length;
+    if (activeKeysCount >= 10) {
+      res.status(400).json({ error: 'Limite de 10 chaves MCP ativas atingido. Revogue uma chave antiga antes de criar outra.' });
+      return;
+    }
+
+    const { secret, prefix, hash } = generateMcpSecret();
+    const entry: StoredMcpKey = {
+      id: newId('mcp'),
+      userId: user.id,
+      label,
+      assistantName,
+      keyPrefix: prefix,
+      keyHash: hash,
+      scopes,
+      requireConfirmPublish: req.body?.requireConfirmPublish !== false,
+      requireConfirmBatchDelete: req.body?.requireConfirmBatchDelete !== false,
+      createdAt: new Date().toISOString(),
+    };
+
+    db.mcpKeys.push(entry);
+    addAuditLog('mcp_key_created', `Chave MCP "${label}" (${assistantName}) criada.`, user.id);
+    saveDb();
+
+    res.status(201).json({
+      secretKey: secret,
+      key: toPublicMcpKey(entry),
+      dashboard: buildDashboardSnapshot(user),
+    });
+  });
+
+  app.patch('/api/mcp/keys/:id', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const key = db.mcpKeys.find((k) => k.id === req.params.id && k.userId === user.id && !k.revokedAt);
+    if (!key) {
+      res.status(404).json({ error: 'Chave MCP ativa não encontrada.' });
+      return;
+    }
+    if (Array.isArray(req.body?.scopes)) {
+      const next: Array<'read' | 'schedule' | 'publish_now'> = [];
+      if (req.body.scopes.includes('read')) next.push('read');
+      if (req.body.scopes.includes('schedule')) next.push('schedule');
+      if (req.body.scopes.includes('publish_now')) next.push('publish_now');
+      key.scopes = next.length > 0 ? next : ['read'];
+    }
+    if (typeof req.body?.requireConfirmPublish === 'boolean') {
+      key.requireConfirmPublish = req.body.requireConfirmPublish;
+    }
+    if (typeof req.body?.requireConfirmBatchDelete === 'boolean') {
+      key.requireConfirmBatchDelete = req.body.requireConfirmBatchDelete;
+    }
+    addAuditLog('mcp_key_updated', `Permissões da chave MCP "${key.label}" atualizadas.`, user.id);
+    saveDb();
+    res.json({ key: toPublicMcpKey(key), dashboard: buildDashboardSnapshot(user) });
+  });
+
+  app.delete('/api/mcp/keys/:id', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const key = db.mcpKeys.find((k) => k.id === req.params.id && k.userId === user.id);
+    if (!key) {
+      res.status(404).json({ error: 'Chave MCP não encontrada.' });
+      return;
+    }
+    if (!key.revokedAt) {
+      key.revokedAt = new Date().toISOString();
+      addAuditLog('mcp_key_revoked', `Chave MCP "${key.label}" revogada imediatamente.`, user.id);
+      saveDb();
+    }
+    res.json({ ok: true, dashboard: buildDashboardSnapshot(user) });
+  });
+
+  app.post('/api/mcp/demo-account', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const existing = db.accounts.find(
+      (a) => a.userId === user.id && a.handle === '@teste.avatix' && a.status !== 'revoked',
+    );
+    if (existing) {
+      res.json({ created: false, account: toPublicAccount(existing), dashboard: buildDashboardSnapshot(user) });
+      return;
+    }
+
+    const plan = getUserPlan(user);
+    const activeSocialCount = db.accounts.filter(
+      (a) => a.userId === user.id && a.provider !== 'google_drive' && a.status !== 'revoked',
+    ).length;
+    if (activeSocialCount >= plan.maxAccounts) {
+      res.status(403).json({
+        error: `Seu plano ${plan.name} permite ${plan.maxAccounts} conta(s). Desvincule uma ou faça upgrade para adicionar @teste.avatix.`,
+      });
+      return;
+    }
+
+    const now = new Date();
+    const demoAcc: StoredAccount = {
+      id: newId('acc'),
+      userId: user.id,
+      provider: 'instagram',
+      handle: '@teste.avatix',
+      displayName: 'Instagram Demo (@teste.avatix)',
+      status: 'active',
+      mode: 'demo',
+      encryptedAccessToken: encryptString(`avatix_demo_mcp_${newId()}`),
+      encryptedRefreshToken: encryptString(`avatix_demo_refresh_${newId()}`),
+      tokenExpiresAt: new Date(now.getTime() + 60 * 24 * 60 * 60 * 1000).toISOString(),
+      rateLimitRemaining: PROVIDER_META.instagram.rateLimitPerDay,
+      lastCheckedAt: now.toISOString(),
+      createdAt: now.toISOString(),
+    };
+    db.accounts.push(demoAcc);
+    addAuditLog('account_demo_mcp', 'Conta fictícia @teste.avatix criada para testes com assistente MCP.', user.id);
+    saveDb();
+    res.status(201).json({ created: true, account: toPublicAccount(demoAcc), dashboard: buildDashboardSnapshot(user) });
+  });
+
+  app.post('/api/mcp/test-connection', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const activeKey = db.mcpKeys.find((k) => k.userId === user.id && !k.revokedAt);
+    const usage = computeUsageBreakdown(user.id);
+    const linkedSocial = db.accounts.filter(
+      (a) => a.userId === user.id && a.provider !== 'google_drive' && a.status !== 'revoked',
+    ).length;
+
+    res.json({
+      ok: true,
+      endpointUrl: resolveMcpEndpointUrl(req),
+      protocolVersion: '2025-03-26',
+      toolsCount: MCP_TOOLS.length,
+      tools: MCP_TOOLS.map((t) => ({ name: t.name, requiredScope: t.requiredScope })),
+      hasActiveKey: Boolean(activeKey),
+      activeKeyLabel: activeKey?.label ?? null,
+      linkedSocialAccounts: linkedSocial,
+      monthlyUsage: `${usage.currentMonthCount}/${getUserPlan(user).maxPostsPerMonth}`,
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/mcp', (req, res) => {
+    void handleMcpJsonRpc(req, res);
+  });
+  app.get('/api/mcp', (req, res) => {
+    handleMcpGet(req, res);
+  });
+
+  // ---- Admin AVATIX Routes (Never exposes passwords or OAuth tokens!) ----
+  app.post('/api/admin/claim', requireAuth, (req: AuthedRequest, res) => {
+    const db = getDb();
+    if (req.user!.email !== ADMIN_EMAIL) {
+      res.status(403).json({ error: 'Somente o e-mail administrativo AVATIX pode concluir a configuração inicial.' });
+      return;
+    }
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+    if (envPasscode) {
+      res.status(403).json({ error: 'Senha de admin já configurada via variável de ambiente.' });
+      return;
+    }
+    if (db.adminSetupClaimed) {
+      res.status(403).json({ error: 'A configuração inicial de admin já foi concluída.' });
+      return;
+    }
+    const passcode = String(req.body?.passcode || '');
+    if (passcode.length < 8) {
+      res.status(400).json({ error: 'Escolha uma senha administrativa com pelo menos 8 caracteres.' });
+      return;
+    }
+    db.adminPasscodeHash = hashPassword(passcode);
+    db.adminSetupClaimed = true;
+    req.user!.role = 'admin';
+    addAuditLog('admin_claimed', `Administração Avatix ativada por ${req.user!.email}.`, req.user!.id);
+    saveDb();
+    const token = signSessionToken({ uid: req.user!.id, role: 'admin' });
+    setSessionCookie(res, token);
+    res.json({ ok: true, token, admin: buildAdminSnapshot() });
+  });
+
+  app.post('/api/admin/unlock', requireAuth, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const passcode = String(req.body?.passcode || '');
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+    const ok = envPasscode
+      ? timingSafeEqualString(passcode, envPasscode)
+      : Boolean(db.adminPasscodeHash && verifyPassword(passcode, db.adminPasscodeHash));
+
+    if (!ok) {
+      res.status(401).json({ error: 'Credencial administrativa inválida.' });
+      return;
+    }
+    req.user!.role = 'admin';
+    saveDb();
+    const token = signSessionToken({ uid: req.user!.id, role: 'admin' });
+    setSessionCookie(res, token);
+    res.json({ ok: true, token, admin: buildAdminSnapshot() });
+  });
+
+  app.get('/api/admin/overview', requireAdmin, (_req, res) => {
+    res.json(buildAdminSnapshot());
+  });
+
+  app.patch('/api/admin/plans/:id', requireAdmin, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const plan = db.plans.find((p) => p.id === req.params.id);
+    if (!plan) {
+      res.status(404).json({ error: 'Plano não encontrado.' });
+      return;
+    }
+    if (typeof req.body?.priceMonthlyCents === 'number' && req.body.priceMonthlyCents >= 0) {
+      plan.priceMonthlyCents = Math.round(req.body.priceMonthlyCents);
+    }
+    if (typeof req.body?.maxAccounts === 'number' && req.body.maxAccounts >= 1) {
+      plan.maxAccounts = Math.round(req.body.maxAccounts);
+    }
+    if (typeof req.body?.maxPostsPerMonth === 'number' && req.body.maxPostsPerMonth >= 1) {
+      plan.maxPostsPerMonth = Math.round(req.body.maxPostsPerMonth);
+    }
+    if (typeof req.body?.maxStorageMb === 'number' && req.body.maxStorageMb >= 50) {
+      plan.maxStorageMb = Math.round(req.body.maxStorageMb);
+    }
+    if (typeof req.body?.name === 'string' && req.body.name.trim()) {
+      plan.name = req.body.name.trim().slice(0, 40);
+    }
+    addAuditLog(
+      'admin_plan_updated',
+      `Plano ${plan.name} atualizado para R$ ${(plan.priceMonthlyCents / 100).toFixed(2)}/mês (${plan.maxAccounts} contas, ${plan.maxPostsPerMonth} posts).`,
+      req.user!.id,
+    );
+    saveDb();
+    res.json({ admin: buildAdminSnapshot() });
+  });
+
+  // ---- Vite Middleware (dev) or Static Dist (prod) ----
+  if (process.env.NODE_ENV === 'production') {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.use((req, res, next) => {
+      if (req.path.startsWith('/api/')) {
+        next();
+        return;
+      }
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Avatix Post servidor ativo na porta ${PORT}`);
+  });
+}
+
+bootstrapServer().catch((err) => {
+  console.error('Falha ao iniciar Avatix Post:', err);
+  process.exit(1);
+});

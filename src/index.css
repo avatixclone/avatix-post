@@ -1,0 +1,40 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-sans: "DM Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --color-avatix-purple: #5B21B6;
+  --color-avatix-purple-dark: #4C1D95;
+  --color-avatix-obsidian: #140B24;
+  --color-avatix-lime: #A3E635;
+  --color-avatix-lime-hover: #84CC16;
+  --color-avatix-surface: #F4F2F8;
+  --color-avatix-border: #E4DFEE;
+  --color-avatix-ink: #1B1429;
+  --color-avatix-muted: #584E6E;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    color: var(--color-avatix-ink);
+    background-color: #FAFAFA;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+  }
+
+  button, a, input, select, textarea {
+    outline-color: #5B21B6;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}

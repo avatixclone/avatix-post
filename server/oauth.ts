@@ -1,0 +1,331 @@
+import crypto from 'node:crypto';
+import type { SocialProvider } from '../src/types.ts';
+
+interface OAuthStateEntry {
+  userId: string;
+  provider: SocialProvider;
+  nonceHash: string;
+  codeVerifier: string;
+  redirectUri: string;
+  expiresAt: number;
+}
+
+const STATE_TTL_MS = 10 * 60 * 1000;
+const MAX_STATE_ENTRIES = 500;
+
+const globalRef = globalThis as unknown as {
+  __avatixOauthStates?: Map<string, OAuthStateEntry>;
+};
+
+function getStateStore(): Map<string, OAuthStateEntry> {
+  if (!globalRef.__avatixOauthStates) {
+    globalRef.__avatixOauthStates = new Map<string, OAuthStateEntry>();
+  }
+  return globalRef.__avatixOauthStates;
+}
+
+export function getAppBaseUrl(): string {
+  const configured = process.env.APP_URL?.trim();
+  if (configured && configured !== 'MY_APP_URL') {
+    return configured.replace(/\/+$/, '');
+  }
+  return 'https://post.avatix.com.br';
+}
+
+export function getCallbackUrl(): string {
+  return `${getAppBaseUrl()}/auth/callback`;
+}
+
+export function sha256Hex(input: string): string {
+  return crypto.createHash('sha256').update(input, 'utf8').digest('hex');
+}
+
+export function createPkcePair(): { verifier: string; challenge: string } {
+  const verifier = crypto.randomBytes(32).toString('base64url');
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+  return { verifier, challenge };
+}
+
+export function getProviderEnv(provider: SocialProvider): {
+  configured: boolean;
+  clientId: string;
+  clientSecret: string;
+} {
+  if (provider === 'instagram' || provider === 'facebook' || provider === 'threads') {
+    const clientId = process.env.META_APP_ID?.trim() || '';
+    const clientSecret = process.env.META_APP_SECRET?.trim() || '';
+    return { configured: Boolean(clientId && clientSecret), clientId, clientSecret };
+  }
+  if (provider === 'tiktok') {
+    const clientId = process.env.TIKTOK_CLIENT_KEY?.trim() || '';
+    const clientSecret = process.env.TIKTOK_CLIENT_SECRET?.trim() || '';
+    return { configured: Boolean(clientId && clientSecret), clientId, clientSecret };
+  }
+  if (provider === 'youtube' || provider === 'google_drive') {
+    const clientId = process.env.GOOGLE_CLIENT_ID?.trim() || '';
+    const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || '';
+    return { configured: Boolean(clientId && clientSecret), clientId, clientSecret };
+  }
+  const clientId = process.env.LINKEDIN_CLIENT_ID?.trim() || '';
+  const clientSecret = process.env.LINKEDIN_CLIENT_SECRET?.trim() || '';
+  return { configured: Boolean(clientId && clientSecret), clientId, clientSecret };
+}
+
+export function buildAuthorizationUrl(params: {
+  provider: SocialProvider;
+  userId: string;
+}): { configured: boolean; url?: string; nonce?: string; redirectUri: string; reason?: string } {
+  const env = getProviderEnv(params.provider);
+  const redirectUri = getCallbackUrl();
+
+  if (!env.configured) {
+    return {
+      configured: false,
+      redirectUri,
+      reason:
+        'Credenciais OAuth de produção ainda não configuradas neste servidor (aprovação externa pendente). Use o modo demonstração sinalizado para testar.',
+    };
+  }
+
+  const store = getStateStore();
+  // Prune expired entries
+  const now = Date.now();
+  for (const [k, v] of store.entries()) {
+    if (v.expiresAt <= now) store.delete(k);
+  }
+  if (store.size >= MAX_STATE_ENTRIES) {
+    const firstKey = store.keys().next().value;
+    if (firstKey) store.delete(firstKey);
+  }
+
+  const state = crypto.randomBytes(24).toString('base64url');
+  const nonce = crypto.randomBytes(24).toString('base64url');
+  const pkce = createPkcePair();
+
+  store.set(state, {
+    userId: params.userId,
+    provider: params.provider,
+    nonceHash: sha256Hex(nonce),
+    codeVerifier: pkce.verifier,
+    redirectUri,
+    expiresAt: now + STATE_TTL_MS,
+  });
+
+  let url = '';
+  if (params.provider === 'instagram' || params.provider === 'facebook') {
+    const scope =
+      params.provider === 'instagram'
+        ? 'instagram_basic,instagram_content_publish,pages_show_list,pages_read_engagement'
+        : 'pages_show_list,pages_manage_posts,pages_read_engagement';
+    const qs = new URLSearchParams({
+      client_id: env.clientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope,
+      state,
+    });
+    url = `https://www.facebook.com/v21.0/dialog/oauth?${qs.toString()}`;
+  } else if (params.provider === 'threads') {
+    const qs = new URLSearchParams({
+      client_id: env.clientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope: 'threads_basic,threads_content_publish',
+      state,
+    });
+    url = `https://threads.net/oauth/authorize?${qs.toString()}`;
+  } else if (params.provider === 'tiktok') {
+    const qs = new URLSearchParams({
+      client_key: env.clientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope: 'user.info.basic,video.publish,video.upload',
+      state,
+      code_challenge: pkce.challenge,
+      code_challenge_method: 'S256',
+    });
+    url = `https://www.tiktok.com/v2/auth/authorize/?${qs.toString()}`;
+  } else if (params.provider === 'youtube' || params.provider === 'google_drive') {
+    const scope =
+      params.provider === 'youtube'
+        ? 'https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly'
+        : 'https://www.googleapis.com/auth/drive.readonly';
+    const qs = new URLSearchParams({
+      client_id: env.clientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      access_type: 'offline',
+      prompt: 'consent',
+      scope,
+      state,
+      code_challenge: pkce.challenge,
+      code_challenge_method: 'S256',
+    });
+    url = `https://accounts.google.com/o/oauth2/v2/auth?${qs.toString()}`;
+  } else {
+    const qs = new URLSearchParams({
+      client_id: env.clientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope: 'openid profile email w_member_social',
+      state,
+    });
+    url = `https://www.linkedin.com/oauth/v2/authorization?${qs.toString()}`;
+  }
+
+  return { configured: true, url, nonce, redirectUri };
+}
+
+export function consumeOAuthState(
+  state: string,
+  nonceCookie: string,
+): OAuthStateEntry | null {
+  const store = getStateStore();
+  const entry = store.get(state);
+  store.delete(state);
+  if (!entry || entry.expiresAt <= Date.now()) return null;
+  if (!nonceCookie) return null;
+  const expected = Buffer.from(entry.nonceHash, 'utf8');
+  const provided = Buffer.from(sha256Hex(nonceCookie), 'utf8');
+  if (expected.length !== provided.length || !crypto.timingSafeEqual(expected, provided)) {
+    return null;
+  }
+  return entry;
+}
+
+export async function exchangeCodeForTokens(params: {
+  provider: SocialProvider;
+  code: string;
+  redirectUri: string;
+  codeVerifier: string;
+}): Promise<{ accessToken: string; refreshToken: string; expiresInSec: number; handle: string }> {
+  const env = getProviderEnv(params.provider);
+  if (!env.configured) {
+    throw new Error('Credenciais OAuth não configuradas.');
+  }
+
+  if (params.provider === 'instagram' || params.provider === 'facebook') {
+    const qs = new URLSearchParams({
+      client_id: env.clientId,
+      client_secret: env.clientSecret,
+      redirect_uri: params.redirectUri,
+      code: params.code,
+    });
+    const res = await fetch(`https://graph.facebook.com/v21.0/oauth/access_token?${qs.toString()}`);
+    const data = (await res.json()) as { access_token?: string; expires_in?: number; error?: { message?: string } };
+    if (!res.ok || !data.access_token) {
+      throw new Error(data.error?.message || 'Falha ao trocar código Meta.');
+    }
+    return {
+      accessToken: data.access_token,
+      refreshToken: data.access_token,
+      expiresInSec: data.expires_in || 60 * 24 * 3600,
+      handle: `@${params.provider}_oauth`,
+    };
+  }
+
+  if (params.provider === 'threads') {
+    const body = new URLSearchParams({
+      client_id: env.clientId,
+      client_secret: env.clientSecret,
+      grant_type: 'authorization_code',
+      redirect_uri: params.redirectUri,
+      code: params.code,
+    });
+    const res = await fetch('https://graph.threads.net/oauth/access_token', { method: 'POST', body });
+    const data = (await res.json()) as { access_token?: string; user_id?: string };
+    if (!res.ok || !data.access_token) {
+      throw new Error('Falha ao trocar código Threads.');
+    }
+    return {
+      accessToken: data.access_token,
+      refreshToken: data.access_token,
+      expiresInSec: 60 * 24 * 3600,
+      handle: `@threads_${data.user_id || 'conta'}`,
+    };
+  }
+
+  if (params.provider === 'tiktok') {
+    const body = new URLSearchParams({
+      client_key: env.clientId,
+      client_secret: env.clientSecret,
+      code: params.code,
+      grant_type: 'authorization_code',
+      redirect_uri: params.redirectUri,
+      code_verifier: params.codeVerifier,
+    });
+    const res = await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body,
+    });
+    const data = (await res.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      open_id?: string;
+    };
+    if (!res.ok || !data.access_token) {
+      throw new Error('Falha ao trocar código TikTok.');
+    }
+    return {
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token || data.access_token,
+      expiresInSec: data.expires_in || 86400,
+      handle: `@tiktok_${(data.open_id || '').slice(0, 6) || 'conta'}`,
+    };
+  }
+
+  if (params.provider === 'youtube' || params.provider === 'google_drive') {
+    const body = new URLSearchParams({
+      client_id: env.clientId,
+      client_secret: env.clientSecret,
+      code: params.code,
+      grant_type: 'authorization_code',
+      redirect_uri: params.redirectUri,
+      code_verifier: params.codeVerifier,
+    });
+    const res = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body,
+    });
+    const data = (await res.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+    };
+    if (!res.ok || !data.access_token) {
+      throw new Error('Falha ao trocar código Google.');
+    }
+    return {
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token || data.access_token,
+      expiresInSec: data.expires_in || 3600,
+      handle: params.provider === 'youtube' ? '@youtube_canal' : 'Google Drive',
+    };
+  }
+
+  const body = new URLSearchParams({
+    grant_type: 'authorization_code',
+    code: params.code,
+    redirect_uri: params.redirectUri,
+    client_id: env.clientId,
+    client_secret: env.clientSecret,
+  });
+  const res = await fetch('https://www.linkedin.com/oauth/v2/accessToken', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body,
+  });
+  const data = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
+  if (!res.ok || !data.access_token) {
+    throw new Error('Falha ao trocar código LinkedIn.');
+  }
+  return {
+    accessToken: data.access_token,
+    refreshToken: data.refresh_token || data.access_token,
+    expiresInSec: data.expires_in || 60 * 24 * 3600,
+    handle: '@linkedin_perfil',
+  };
+}

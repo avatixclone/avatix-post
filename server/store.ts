@@ -1,0 +1,516 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  AccountStatus,
+  McpAuditLogEntry,
+  McpScope,
+  Plan,
+  PostResult,
+  PostStatus,
+  PublicLinkedAccount,
+  PublicMcpKey,
+  PublicMediaItem,
+  PublicPayment,
+  PublicPost,
+  PublicUser,
+  SavedHashtagGroup,
+  SocialProvider,
+  StorageSummary,
+  UsageBreakdown,
+} from '../src/types.ts';
+import { newId } from './crypto.ts';
+
+export const APP_TIMEZONE = 'America/Sao_Paulo';
+export const DATA_DIR = path.resolve(process.cwd(), 'data');
+export const MEDIA_DIR = path.join(DATA_DIR, 'media');
+export const THUMBS_DIR = path.join(DATA_DIR, 'thumbs');
+const DB_PATH = path.join(DATA_DIR, 'db.json');
+
+export interface StoredUser extends PublicUser {
+  passwordHash: string;
+  asaasCustomerId?: string;
+  asaasSubscriptionId?: string;
+}
+
+export interface StoredAccount {
+  id: string;
+  userId: string;
+  provider: SocialProvider;
+  handle: string;
+  displayName: string;
+  status: AccountStatus;
+  mode: 'demo' | 'oauth';
+  encryptedAccessToken: string;
+  encryptedRefreshToken: string;
+  tokenExpiresAt: string;
+  rateLimitRemaining: number;
+  lastCheckedAt: string;
+  createdAt: string;
+}
+
+export interface StoredMedia {
+  id: string;
+  userId: string;
+  filename: string;
+  mimeType: string;
+  mediaType: 'image' | 'video';
+  originalSizeBytes: number;
+  thumbSizeBytes: number;
+  source: 'upload' | 'google_drive';
+  driveFileId?: string;
+  deleteFromDriveOnPublish: boolean;
+  encryptedFilePath?: string;
+  originalDeletedAt?: string;
+  thumbPath: string;
+  width?: number;
+  height?: number;
+  aspectRatioLabel?: string;
+  isVertical916?: boolean;
+  durationSec?: number;
+  orderIndex: number;
+  createdAt: string;
+}
+
+export interface StoredPost {
+  id: string;
+  userId: string;
+  mediaId: string;
+  status: PostStatus;
+  scheduledAt: string;
+  baseCaption: string;
+  networkCaptions: Record<string, string>;
+  accountIds: string[];
+  aiGenerated: boolean;
+  hashtags: string[];
+  retryCount: number;
+  maxRetries: number;
+  nextRetryAt?: string;
+  lastError?: string;
+  simulateError?: boolean;
+  publishedAt?: string;
+  results: PostResult[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StoredHashtag extends SavedHashtagGroup {
+  userId: string;
+}
+
+export interface StoredPayment extends PublicPayment {}
+
+export interface AuditLogEntry {
+  id: string;
+  userId?: string;
+  action: string;
+  detail: string;
+  createdAt: string;
+}
+
+export interface StoredMcpKey {
+  id: string;
+  userId: string;
+  label: string;
+  assistantName: string;
+  keyPrefix: string;
+  keyHash: string;
+  scopes: McpScope[];
+  requireConfirmPublish: boolean;
+  requireConfirmBatchDelete: boolean;
+  lastUsedAt?: string;
+  createdAt: string;
+  revokedAt?: string;
+}
+
+export interface Database {
+  users: StoredUser[];
+  plans: Plan[];
+  accounts: StoredAccount[];
+  media: StoredMedia[];
+  posts: StoredPost[];
+  hashtags: StoredHashtag[];
+  payments: StoredPayment[];
+  mcpKeys: StoredMcpKey[];
+  mcpLogs: McpAuditLogEntry[];
+  processedWebhookIds: string[];
+  auditLogs: AuditLogEntry[];
+  adminSetupClaimed: boolean;
+  adminPasscodeHash?: string;
+}
+
+const DEFAULT_PLANS: Plan[] = [
+  {
+    id: 'free',
+    name: 'Demo gratuita',
+    subtitle: 'Para testar o fluxo sem cartão',
+    priceMonthlyCents: 0,
+    maxAccounts: 1,
+    maxPostsPerMonth: 10,
+    maxStorageMb: 250,
+    features: [
+      '1 conta de rede social vinculada',
+      'Até 10 posts agendados por mês',
+      '250 MB de espaço temporário criptografado',
+      'Exclusão automática do original após publicar',
+    ],
+    isDemo: true,
+  },
+  {
+    id: 'pro',
+    name: 'Profissional',
+    subtitle: 'Para autônomos e criadores',
+    priceMonthlyCents: 4990,
+    maxAccounts: 6,
+    maxPostsPerMonth: 120,
+    maxStorageMb: 5000,
+    features: [
+      'Até 6 contas vinculadas (todas as redes)',
+      'Até 120 posts agendados por mês',
+      '5 GB de espaço temporário criptografado',
+      'Importação do Google Drive opcional',
+      'Legenda personalizada por rede e hashtags salvas',
+    ],
+    isDemo: false,
+  },
+  {
+    id: 'agency',
+    name: 'Pequena empresa',
+    subtitle: 'Para lojas, clínicas e times',
+    priceMonthlyCents: 11990,
+    maxAccounts: 18,
+    maxPostsPerMonth: 400,
+    maxStorageMb: 20000,
+    features: [
+      'Até 18 contas vinculadas',
+      'Até 400 posts agendados por mês',
+      '20 GB de espaço temporário criptografado',
+      'Reenvio automático com espera inteligente',
+      'Histórico com miniatura, link e métricas básicas',
+    ],
+    isDemo: false,
+  },
+];
+
+function ensureDirs(): void {
+  fs.mkdirSync(MEDIA_DIR, { recursive: true });
+  fs.mkdirSync(THUMBS_DIR, { recursive: true });
+}
+
+function createEmptyDb(): Database {
+  return {
+    users: [],
+    plans: DEFAULT_PLANS,
+    accounts: [],
+    media: [],
+    posts: [],
+    hashtags: [],
+    payments: [],
+    mcpKeys: [],
+    mcpLogs: [],
+    processedWebhookIds: [],
+    auditLogs: [],
+    adminSetupClaimed: false,
+  };
+}
+
+let cachedDb: Database | null = null;
+
+export function getDb(): Database {
+  if (cachedDb) return cachedDb;
+  ensureDirs();
+  if (fs.existsSync(DB_PATH)) {
+    try {
+      const raw = fs.readFileSync(DB_PATH, 'utf8');
+      cachedDb = JSON.parse(raw) as Database;
+      if (!Array.isArray(cachedDb.plans) || cachedDb.plans.length === 0) {
+        cachedDb.plans = DEFAULT_PLANS;
+      }
+      if (!Array.isArray(cachedDb.mcpKeys)) cachedDb.mcpKeys = [];
+      if (!Array.isArray(cachedDb.mcpLogs)) cachedDb.mcpLogs = [];
+      if (!Array.isArray(cachedDb.auditLogs)) cachedDb.auditLogs = [];
+      if (!Array.isArray(cachedDb.processedWebhookIds)) cachedDb.processedWebhookIds = [];
+      return cachedDb;
+    } catch {
+      cachedDb = createEmptyDb();
+      saveDb();
+      return cachedDb;
+    }
+  }
+  cachedDb = createEmptyDb();
+  saveDb();
+  return cachedDb;
+}
+
+export function saveDb(): void {
+  if (!cachedDb) return;
+  ensureDirs();
+  const tmpPath = `${DB_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(cachedDb, null, 2), 'utf8');
+  fs.renameSync(tmpPath, DB_PATH);
+}
+
+export function safeResolveInside(baseDir: string, ...segments: string[]): string {
+  const normalizedBase = path.resolve(baseDir);
+  const target = path.resolve(normalizedBase, ...segments);
+  if (target !== normalizedBase && !target.startsWith(normalizedBase + path.sep)) {
+    throw new Error('Caminho de arquivo fora do diretório permitido');
+  }
+  return target;
+}
+
+export function getUserMediaDir(userId: string): string {
+  if (!/^[a-zA-Z0-9_-]+$/.test(userId)) {
+    throw new Error('Identificador de cliente inválido');
+  }
+  const dir = safeResolveInside(MEDIA_DIR, userId);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+export function getUserThumbsDir(userId: string): string {
+  if (!/^[a-zA-Z0-9_-]+$/.test(userId)) {
+    throw new Error('Identificador de cliente inválido');
+  }
+  const dir = safeResolveInside(THUMBS_DIR, userId);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+export function toMonthKeyInSaoPaulo(isoOrDate: string | Date): string {
+  const dt = typeof isoOrDate === 'string' ? new Date(isoOrDate) : isoOrDate;
+  if (Number.isNaN(dt.getTime())) return '0000-00';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: APP_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+  }).formatToParts(dt);
+  const y = parts.find((p) => p.type === 'year')?.value ?? '2026';
+  const m = parts.find((p) => p.type === 'month')?.value ?? '01';
+  return `${y}-${m}`;
+}
+
+export function formatMonthLabelSaoPaulo(date = new Date()): string {
+  return new Intl.DateTimeFormat('pt-BR', {
+    timeZone: APP_TIMEZONE,
+    month: 'long',
+    year: 'numeric',
+  }).format(date);
+}
+
+export function toPublicUser(user: StoredUser): PublicUser {
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+    planId: user.planId,
+    subscriptionStatus: user.subscriptionStatus,
+    cancelAtPeriodEnd: user.cancelAtPeriodEnd,
+    accessUntil: user.accessUntil,
+    createdAt: user.createdAt,
+    lgpdConsentAt: user.lgpdConsentAt,
+  };
+}
+
+export function toPublicAccount(account: StoredAccount): PublicLinkedAccount {
+  return {
+    id: account.id,
+    provider: account.provider,
+    handle: account.handle,
+    displayName: account.displayName,
+    status: account.status,
+    mode: account.mode,
+    tokenExpiresAt: account.tokenExpiresAt,
+    rateLimitRemaining: account.rateLimitRemaining,
+    lastCheckedAt: account.lastCheckedAt,
+    createdAt: account.createdAt,
+  };
+}
+
+export function toPublicMcpKey(key: StoredMcpKey): PublicMcpKey {
+  return {
+    id: key.id,
+    label: key.label,
+    assistantName: key.assistantName,
+    keyPrefix: key.keyPrefix,
+    scopes: key.scopes,
+    requireConfirmPublish: key.requireConfirmPublish,
+    requireConfirmBatchDelete: key.requireConfirmBatchDelete,
+    lastUsedAt: key.lastUsedAt,
+    createdAt: key.createdAt,
+    revokedAt: key.revokedAt,
+  };
+}
+
+export function toPublicMedia(media: StoredMedia): PublicMediaItem {
+  const hasOriginalFile = Boolean(
+    media.encryptedFilePath && fs.existsSync(safeResolveInside(MEDIA_DIR, media.encryptedFilePath)),
+  );
+  return {
+    id: media.id,
+    filename: media.filename,
+    mimeType: media.mimeType,
+    mediaType: media.mediaType,
+    originalSizeBytes: media.originalSizeBytes,
+    thumbSizeBytes: media.thumbSizeBytes,
+    source: media.source,
+    driveFileId: media.driveFileId,
+    deleteFromDriveOnPublish: media.deleteFromDriveOnPublish,
+    hasOriginalFile,
+    originalDeletedAt: media.originalDeletedAt,
+    thumbUrl: `/api/media/${media.id}/thumb`,
+    width: media.width,
+    height: media.height,
+    aspectRatioLabel: media.aspectRatioLabel,
+    isVertical916: media.isVertical916,
+    durationSec: media.durationSec,
+    orderIndex: media.orderIndex,
+    createdAt: media.createdAt,
+  };
+}
+
+export function toPublicPost(post: StoredPost, mediaMap: Map<string, StoredMedia>): PublicPost {
+  const media = mediaMap.get(post.mediaId);
+  return {
+    id: post.id,
+    mediaId: post.mediaId,
+    media: media ? toPublicMedia(media) : undefined,
+    status: post.status,
+    scheduledAt: post.scheduledAt,
+    baseCaption: post.baseCaption,
+    networkCaptions: post.networkCaptions,
+    accountIds: post.accountIds,
+    aiGenerated: post.aiGenerated,
+    hashtags: post.hashtags,
+    retryCount: post.retryCount,
+    maxRetries: post.maxRetries,
+    nextRetryAt: post.nextRetryAt,
+    lastError: post.lastError,
+    simulateError: post.simulateError,
+    publishedAt: post.publishedAt,
+    results: post.results,
+    createdAt: post.createdAt,
+    updatedAt: post.updatedAt,
+  };
+}
+
+export function computeStorageSummary(userId: string, plan: Plan): StorageSummary {
+  const db = getDb();
+  const userMedia = db.media.filter((m) => m.userId === userId);
+  let pendingOriginalsBytes = 0;
+  let thumbnailsBytes = 0;
+  let pendingFilesCount = 0;
+  let cleanedFilesCount = 0;
+  let savedBytesByCleanup = 0;
+
+  for (const item of userMedia) {
+    thumbnailsBytes += item.thumbSizeBytes;
+    const hasOriginal =
+      item.encryptedFilePath && fs.existsSync(safeResolveInside(MEDIA_DIR, item.encryptedFilePath));
+    if (hasOriginal) {
+      pendingOriginalsBytes += item.originalSizeBytes;
+      pendingFilesCount += 1;
+    } else if (item.originalDeletedAt) {
+      cleanedFilesCount += 1;
+      savedBytesByCleanup += item.originalSizeBytes;
+    }
+  }
+
+  return {
+    usedBytes: pendingOriginalsBytes + thumbnailsBytes,
+    pendingOriginalsBytes,
+    thumbnailsBytes,
+    limitBytes: plan.maxStorageMb * 1024 * 1024,
+    pendingFilesCount,
+    cleanedFilesCount,
+    savedBytesByCleanup,
+  };
+}
+
+export function getUserPlan(user: StoredUser): Plan {
+  const db = getDb();
+  if (
+    user.cancelAtPeriodEnd &&
+    user.accessUntil &&
+    new Date(user.accessUntil).getTime() <= Date.now()
+  ) {
+    user.planId = 'free';
+    user.subscriptionStatus = 'canceled';
+    user.cancelAtPeriodEnd = false;
+  }
+  return db.plans.find((p) => p.id === user.planId) ?? db.plans[0];
+}
+
+export function addAuditLog(action: string, detail: string, userId?: string): void {
+  const db = getDb();
+  db.auditLogs.unshift({
+    id: newId('log'),
+    userId,
+    action,
+    detail,
+    createdAt: new Date().toISOString(),
+  });
+  if (db.auditLogs.length > 200) {
+    db.auditLogs = db.auditLogs.slice(0, 200);
+  }
+}
+
+export function addMcpAuditLog(entry: Omit<McpAuditLogEntry, 'id' | 'createdAt'>): McpAuditLogEntry {
+  const db = getDb();
+  const full: McpAuditLogEntry = {
+    ...entry,
+    id: newId('mcplog'),
+    createdAt: new Date().toISOString(),
+  };
+  db.mcpLogs.unshift(full);
+  if (db.mcpLogs.length > 400) {
+    db.mcpLogs = db.mcpLogs.slice(0, 400);
+  }
+  return full;
+}
+
+export function computeUsageBreakdown(userId: string): UsageBreakdown {
+  const db = getDb();
+  const currentMonthKey = toMonthKeyInSaoPaulo(new Date());
+  let currentMonthCount = 0;
+  let nextMonthsCount = 0;
+  let totalScheduledCount = 0;
+  let publishedCount = 0;
+
+  for (const p of db.posts) {
+    if (p.userId !== userId) continue;
+    if (p.status === 'published') publishedCount += 1;
+    if (p.status === 'scheduled' || p.status === 'paused' || p.status === 'draft' || p.status === 'failed') {
+      totalScheduledCount += 1;
+    }
+    const postKey = toMonthKeyInSaoPaulo(p.scheduledAt || p.createdAt);
+    if (postKey === currentMonthKey) {
+      currentMonthCount += 1;
+    } else if (postKey > currentMonthKey) {
+      nextMonthsCount += 1;
+    }
+  }
+
+  return {
+    timezone: APP_TIMEZONE,
+    currentMonthKey,
+    currentMonthLabel: formatMonthLabelSaoPaulo(new Date()),
+    currentMonthCount,
+    nextMonthsCount,
+    totalScheduledCount,
+    publishedCount,
+    ruleText: 'Posts contam no mês da data agendada (fuso America/Sao_Paulo). Agendamentos de meses futuros não descontam do limite deste mês.',
+  };
+}
+
+export function countPostsInMonth(userId: string, monthKey: string): number {
+  const db = getDb();
+  return db.posts.filter((p) => {
+    if (p.userId !== userId) return false;
+    return toMonthKeyInSaoPaulo(p.scheduledAt || p.createdAt) === monthKey;
+  }).length;
+}
+
+export function countPostsThisMonth(userId: string): number {
+  return countPostsInMonth(userId, toMonthKeyInSaoPaulo(new Date()));
+}
