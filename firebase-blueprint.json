@@ -176,6 +176,35 @@
           "type": "string",
           "maxLength": 8192
         },
+        "linkedPageName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "igUserId": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "igUsername": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "igDisplayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "igAvatarUrl": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "metaTasks": {
+          "type": "array"
+        },
+        "metaPermissions": {
+          "type": "array"
+        },
+        "metaDiagnostic": {
+          "type": "object"
+        },
         "status": {
           "type": "string",
           "enum": ["active", "expiring_soon", "expired", "revoked"],

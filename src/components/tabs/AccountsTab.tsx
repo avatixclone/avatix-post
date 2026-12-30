@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
-import { AlertTriangle, Check, Info, Layers, RefreshCw, ShieldCheck, Unlink } from 'lucide-react';
+import { AlertTriangle, Check, ChevronDown, ChevronUp, Info, Layers, RefreshCw, ShieldCheck, Unlink } from 'lucide-react';
 import {
   PROVIDER_META,
   type DashboardSnapshot,
   type MetaAuthorizedPageInfo,
+  type MetaDiscoveryDiagnostic,
+  type PublicLinkedAccount,
   type SocialProvider,
 } from '../../types';
 import { apiRequest, formatShortDatePtBr } from '../../lib/api';
@@ -35,12 +37,42 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
 
   // Meta Page Picker State (Facebook Pages & linked Instagram Professional accounts)
   const [pagePickerAccountId, setPagePickerAccountId] = useState<string | null>(null);
+  const [pagePickerSelectionToken, setPagePickerSelectionToken] = useState<string | null>(null);
   const [pagePickerProvider, setPagePickerProvider] = useState<'facebook' | 'instagram' | null>(null);
   const [pagePickerPages, setPagePickerPages] = useState<MetaAuthorizedPageInfo[]>([]);
   const [pagePickerSelectedIds, setPagePickerSelectedIds] = useState<string[]>([]);
+  const [pagePickerAlreadyLinkedPageIds, setPagePickerAlreadyLinkedPageIds] = useState<string[]>([]);
+  const [pagePickerAlreadyLinkedIgIds, setPagePickerAlreadyLinkedIgIds] = useState<string[]>([]);
+  const [pagePickerAlreadyLinkedOnly, setPagePickerAlreadyLinkedOnly] = useState(false);
   const [pagePickerLoading, setPagePickerLoading] = useState(false);
   const [pagePickerSaving, setPagePickerSaving] = useState(false);
   const [pagePickerError, setPagePickerError] = useState('');
+  const [pagePickerDiagnostic, setPagePickerDiagnostic] = useState<MetaDiscoveryDiagnostic | null>(null);
+  const [expandedDiagIds, setExpandedDiagIds] = useState<Record<string, boolean>>({});
+  const [testingDiagId, setTestingDiagId] = useState<string | null>(null);
+
+  const closeMetaPagePicker = () => {
+    setPagePickerAccountId(null);
+    setPagePickerSelectionToken(null);
+    setPagePickerProvider(null);
+    setPagePickerAlreadyLinkedPageIds([]);
+    setPagePickerAlreadyLinkedIgIds([]);
+    setPagePickerAlreadyLinkedOnly(false);
+    setPagePickerError('');
+  };
+
+  const isPickerPageAlreadyLinked = (
+    pg: MetaAuthorizedPageInfo,
+    provider: 'facebook' | 'instagram',
+    linkedPageIds: string[],
+    linkedIgIds: string[],
+  ): boolean => {
+    if (linkedPageIds.includes(pg.pageId)) return true;
+    if (provider === 'instagram' && pg.instagramBusiness?.id) {
+      return linkedIgIds.includes(pg.instagramBusiness.id);
+    }
+    return false;
+  };
 
   const socialCount = dashboard.accounts.filter(
     (a) => a.provider !== 'google_drive' && a.status !== 'revoked',
@@ -51,25 +83,37 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
 
   const openMetaPagePicker = async (accountId: string, provider: 'facebook' | 'instagram') => {
     setPagePickerAccountId(accountId);
+    setPagePickerSelectionToken(null);
     setPagePickerProvider(provider);
     setPagePickerPages([]);
     setPagePickerSelectedIds([]);
+    setPagePickerAlreadyLinkedPageIds([]);
+    setPagePickerAlreadyLinkedIgIds([]);
+    setPagePickerAlreadyLinkedOnly(false);
     setPagePickerError('');
+    setPagePickerDiagnostic(null);
     setPagePickerLoading(true);
     try {
       const res = await apiRequest<{
         provider: 'facebook' | 'instagram';
         currentPageId?: string;
         currentExternalId?: string;
+        alreadyLinkedPageIds?: string[];
+        alreadyLinkedIgIds?: string[];
         error?: string;
+        diagnostic?: MetaDiscoveryDiagnostic;
         pages: MetaAuthorizedPageInfo[];
       }>(`/api/accounts/${accountId}/meta-pages`);
       setPagePickerPages(res.pages);
+      setPagePickerAlreadyLinkedPageIds(res.alreadyLinkedPageIds || []);
+      setPagePickerAlreadyLinkedIgIds(res.alreadyLinkedIgIds || []);
+      if (res.diagnostic) setPagePickerDiagnostic(res.diagnostic);
       if (res.error) {
         setPagePickerError(res.error);
       } else if (res.pages.length === 0) {
         setPagePickerError(
-          'Nenhuma Página do Facebook foi retornada por esta autorização Meta. Use "Reconectar escolhendo Página" para selecionar sua Página.',
+          res.diagnostic?.diagnosisSummary ||
+            'Nenhuma Página do Facebook foi retornada por esta autorização Meta. Use "Reconectar escolhendo Página" para selecionar sua Página.',
         );
       } else {
         const eligible =
@@ -96,6 +140,68 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
     }
   };
 
+  const openMetaSelectionPicker = async (
+    selectionToken: string,
+    provider: 'facebook' | 'instagram',
+  ) => {
+    setPagePickerAccountId(null);
+    setPagePickerSelectionToken(selectionToken);
+    setPagePickerProvider(provider);
+    setPagePickerPages([]);
+    setPagePickerSelectedIds([]);
+    setPagePickerAlreadyLinkedPageIds([]);
+    setPagePickerAlreadyLinkedIgIds([]);
+    setPagePickerAlreadyLinkedOnly(false);
+    setPagePickerError('');
+    setPagePickerDiagnostic(null);
+    setPagePickerLoading(true);
+    try {
+      const res = await apiRequest<{
+        provider: 'facebook' | 'instagram';
+        alreadyLinkedOnly?: boolean;
+        alreadyLinkedPageIds?: string[];
+        alreadyLinkedIgIds?: string[];
+        error?: string;
+        diagnostic?: MetaDiscoveryDiagnostic;
+        pages: MetaAuthorizedPageInfo[];
+      }>(`/api/oauth/meta-selection/${selectionToken}`);
+      const linkedPages = res.alreadyLinkedPageIds || [];
+      const linkedIgs = res.alreadyLinkedIgIds || [];
+      setPagePickerPages(res.pages);
+      setPagePickerAlreadyLinkedPageIds(linkedPages);
+      setPagePickerAlreadyLinkedIgIds(linkedIgs);
+      setPagePickerAlreadyLinkedOnly(Boolean(res.alreadyLinkedOnly));
+      if (res.diagnostic) setPagePickerDiagnostic(res.diagnostic);
+
+      const eligible =
+        provider === 'instagram'
+          ? res.pages.filter((p) => Boolean(p.instagramBusiness?.id))
+          : res.pages;
+      const newEligible = eligible.filter(
+        (pg) => !isPickerPageAlreadyLinked(pg, provider, linkedPages, linkedIgs),
+      );
+
+      if (res.error) {
+        setPagePickerError(res.error);
+      } else if (res.pages.length === 0) {
+        setPagePickerError(
+          res.diagnostic?.diagnosisSummary ||
+            'Nenhuma nova Página foi retornada pela Meta nesta autorização. Nenhuma conta existente foi alterada.',
+        );
+      } else if (newEligible.length === 0) {
+        setPagePickerError(
+          'A Meta retornou apenas Páginas que já estão vinculadas neste painel. Autorize novamente marcando a nova Página ou inclua business_management.',
+        );
+      }
+
+      setPagePickerSelectedIds(newEligible.length > 0 ? newEligible.map((p) => p.pageId) : []);
+    } catch (err) {
+      setPagePickerError(err instanceof Error ? err.message : 'Sessão de seleção Meta expirada.');
+    } finally {
+      setPagePickerLoading(false);
+    }
+  };
+
   const togglePickerPage = (pageId: string) => {
     setPagePickerSelectedIds((prev) =>
       prev.includes(pageId) ? prev.filter((id) => id !== pageId) : [...prev, pageId],
@@ -104,24 +210,42 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
 
   const handleSaveMetaPages = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pagePickerAccountId || pagePickerSelectedIds.length === 0) return;
+    if ((!pagePickerAccountId && !pagePickerSelectionToken) || pagePickerSelectedIds.length === 0) {
+      return;
+    }
     setPagePickerError('');
     setPagePickerSaving(true);
     try {
-      const res = await apiRequest<{
-        updated: number;
-        added: number;
-        dashboard: DashboardSnapshot;
-      }>(`/api/accounts/${pagePickerAccountId}/select-pages`, {
-        method: 'POST',
-        body: JSON.stringify({ pageIds: pagePickerSelectedIds }),
-      });
-      onUpdate(res.dashboard);
-      const extraMsg =
-        res.added > 0 ? ` e ${res.added} nova(s) Página(s) vinculada(s) em separado` : '';
-      setNotice(`Página oficial atualizada${extraMsg} com sucesso.`);
-      setPagePickerAccountId(null);
-      setPagePickerProvider(null);
+      if (pagePickerSelectionToken) {
+        const res = await apiRequest<{
+          added: number;
+          updated: number;
+          dashboard: DashboardSnapshot;
+        }>(`/api/oauth/meta-selection/${pagePickerSelectionToken}/confirm`, {
+          method: 'POST',
+          body: JSON.stringify({ pageIds: pagePickerSelectedIds }),
+        });
+        onUpdate(res.dashboard);
+        const parts: string[] = [];
+        if (res.added > 0) parts.push(`${res.added} nova(s) Página(s) vinculada(s)`);
+        if (res.updated > 0) parts.push(`${res.updated} Página(s) atualizada(s)`);
+        setNotice(`${parts.join(' e ') || 'Página(s) salva(s)'} em separado com sucesso.`);
+        closeMetaPagePicker();
+      } else if (pagePickerAccountId) {
+        const res = await apiRequest<{
+          updated: number;
+          added: number;
+          dashboard: DashboardSnapshot;
+        }>(`/api/accounts/${pagePickerAccountId}/select-pages`, {
+          method: 'POST',
+          body: JSON.stringify({ pageIds: pagePickerSelectedIds }),
+        });
+        onUpdate(res.dashboard);
+        const extraMsg =
+          res.added > 0 ? ` e ${res.added} nova(s) Página(s) vinculada(s) em separado` : '';
+        setNotice(`Página oficial atualizada${extraMsg} com sucesso.`);
+        closeMetaPagePicker();
+      }
     } catch (err) {
       setPagePickerError(err instanceof Error ? err.message : 'Não foi possível salvar a Página.');
     } finally {
@@ -131,12 +255,16 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
 
   const startConnectFlow = async (
     provider: SocialProvider,
-    options?: { rerequest?: boolean },
+    options?: { rerequest?: boolean; includeBusiness?: boolean; reconnectAccountId?: string },
   ) => {
     setError('');
     setNotice('');
     try {
-      const query = options?.rerequest ? '?rerequest=1' : '';
+      const qs = new URLSearchParams();
+      if (options?.rerequest) qs.set('rerequest', '1');
+      if (options?.includeBusiness) qs.set('business', '1');
+      if (options?.reconnectAccountId) qs.set('reconnectAccountId', options.reconnectAccountId);
+      const query = qs.toString() ? `?${qs.toString()}` : '';
       const oauthRes = await apiRequest<{
         mode: 'oauth' | 'demo';
         configured: boolean;
@@ -165,12 +293,18 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
                     `Conta ${PROVIDER_META[provider].name} conectada via OAuth oficial.`,
                 ),
               );
+              const selectionToken = event.data?.selectionToken
+                ? String(event.data.selectionToken)
+                : '';
               const metaPagesCount = Number(event.data?.metaPagesCount || 0);
+              const requiresSelection = Boolean(event.data?.requiresPageSelection);
               const connectedId = event.data?.accountId ? String(event.data.accountId) : '';
-              if (
+              if (selectionToken && (provider === 'facebook' || provider === 'instagram')) {
+                void openMetaSelectionPicker(selectionToken, provider);
+              } else if (
                 connectedId &&
                 (provider === 'facebook' || provider === 'instagram') &&
-                metaPagesCount > 1
+                (requiresSelection || metaPagesCount > 1)
               ) {
                 void openMetaPagePicker(connectedId, provider);
               }
@@ -304,6 +438,34 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
     }
   };
 
+  const handleRunMetaDiagnostic = async (accountId: string) => {
+    setError('');
+    setNotice('');
+    setTestingDiagId(accountId);
+    try {
+      await apiRequest<{
+        account: PublicLinkedAccount;
+        diagnostic: MetaDiscoveryDiagnostic;
+      }>(`/api/accounts/${accountId}/meta-diagnostic`);
+      const snap = await apiRequest<DashboardSnapshot>('/api/dashboard');
+      onUpdate(snap);
+      setExpandedDiagIds((prev) => ({ ...prev, [accountId]: true }));
+      setNotice('Diagnóstico Meta atualizado com segurança.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao executar diagnóstico Meta.');
+    } finally {
+      setTestingDiagId(null);
+    }
+  };
+
+  const renderPageSourceLabel = (source?: MetaAuthorizedPageInfo['source']) => {
+    if (source === 'owned_page') return 'Business (própria)';
+    if (source === 'client_page') return 'Página de cliente';
+    if (source === 'granular_target') return 'Target granular';
+    if (source === 'page_token') return 'Token da Página';
+    return 'Página autorizada';
+  };
+
   return (
     <div className="space-y-6">
       <div className="rounded-2xl border border-[#D8CEF0] bg-[#F4F2F8] p-5">
@@ -384,6 +546,23 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
                     acc.profileFetchError?.includes('Google Drive API'),
                 );
 
+              const recommended = acc.metaDiagnostic?.recommendedAction;
+              const diagButtonLabel =
+                recommended === 'reconnect_grant_permission'
+                  ? 'Reconectar concedendo permissão'
+                  : recommended === 'reconnect_oauth'
+                    ? 'Reconectar OAuth'
+                    : 'Reconectar escolhendo Página';
+              const showReconnectButton =
+                acc.mode === 'oauth' &&
+                isMetaPageProvider &&
+                (needsMetaPageReconnect ||
+                  recommended === 'reconnect_choose_page' ||
+                  recommended === 'reconnect_grant_permission' ||
+                  recommended === 'reconnect_oauth');
+              const isDiagOpen = Boolean(expandedDiagIds[acc.id]);
+              const isTestingDiag = testingDiagId === acc.id;
+
               return (
                 <article
                   key={acc.id}
@@ -424,7 +603,23 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
                   {acc.externalId && (
                     <p className="mt-2 font-mono text-[11px] text-[#584E6E]">
                       ID oficial: {acc.externalId}
-                      {acc.pageId && acc.pageId !== acc.externalId ? ` · Página: ${acc.pageId}` : ''}
+                      {acc.pageId && acc.pageId !== acc.externalId ? ` · Página ID: ${acc.pageId}` : ''}
+                    </p>
+                  )}
+
+                  {acc.provider === 'instagram' && acc.linkedPageName && (
+                    <p className="mt-1 text-xs font-semibold text-[#5B21B6]">
+                      Instagram ligado via Página {acc.linkedPageName}
+                    </p>
+                  )}
+                  {acc.provider === 'facebook' && acc.igUsername && (
+                    <p className="mt-1 text-xs font-medium text-[#584E6E]">
+                      Instagram conectado a esta Página: <span className="font-semibold text-[#140B24]">@{acc.igUsername}</span>
+                    </p>
+                  )}
+                  {acc.metaTasks && acc.metaTasks.length > 0 && (
+                    <p className="mt-1 font-mono text-[11px] text-[#584E6E]">
+                      Tarefas na Página: {acc.metaTasks.join(', ')}
                     </p>
                   )}
 
@@ -457,6 +652,80 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
                     {acc.rateLimitRemaining}
                   </p>
 
+                  {acc.mode === 'oauth' && isMetaPageProvider && (
+                    <div className="mt-3 rounded-xl border border-[#E4DFEE] bg-[#FAFAFA] p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedDiagIds((prev) => ({ ...prev, [acc.id]: !prev[acc.id] }))
+                          }
+                          className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#5B21B6] hover:underline"
+                        >
+                          {isDiagOpen ? (
+                            <ChevronUp className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          )}
+                          Diagnóstico Meta ({acc.metaDiagnostic?.diagnosisCode || 'Clique para ver'})
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isTestingDiag}
+                          onClick={() => void handleRunMetaDiagnostic(acc.id)}
+                          className="font-mono text-[11px] font-semibold text-[#584E6E] hover:text-[#5B21B6] disabled:opacity-50"
+                        >
+                          {isTestingDiag ? 'Testando rotas...' : 'Re-testar descoberta'}
+                        </button>
+                      </div>
+
+                      {isDiagOpen && acc.metaDiagnostic && (
+                        <div className="mt-2.5 space-y-1.5 border-t border-[#E4DFEE] pt-2.5 font-mono text-[11px] text-[#584E6E]">
+                          <p>
+                            Fluxo: <strong className="text-[#140B24]">{acc.metaDiagnostic.authFlow}</strong> · Tipo token:{' '}
+                            <strong className="text-[#140B24]">{acc.metaDiagnostic.tokenType || 'N/D'}</strong> · Long-lived:{' '}
+                            <strong className="text-[#140B24]">
+                              {acc.metaDiagnostic.longLivedExchanged ? 'Sim (60d)' : 'Curto/Não trocado'}
+                            </strong>
+                          </p>
+                          <p>
+                            Páginas descobertas: <strong className="text-[#140B24]">{acc.metaDiagnostic.totalUniquePages}</strong> · Com Instagram:{' '}
+                            <strong className="text-[#140B24]">{acc.metaDiagnostic.pagesWithInstagram}</strong>
+                          </p>
+                          <p className="break-words">
+                            Concedidas: {acc.metaDiagnostic.permissionsGranted.join(', ') || 'nenhuma'}
+                          </p>
+                          {acc.metaDiagnostic.permissionsDeclined.length > 0 && (
+                            <p className="text-red-700 break-words">
+                              Recusadas: {acc.metaDiagnostic.permissionsDeclined.join(', ')}
+                            </p>
+                          )}
+                          {acc.metaDiagnostic.granularScopes.length > 0 && (
+                            <div className="space-y-0.5">
+                              {acc.metaDiagnostic.granularScopes.map((gs, i) => (
+                                <p key={`${gs.scope}-${i}`}>
+                                  {gs.scope}: {gs.targetCount} target(s){' '}
+                                  {gs.targetIdsMasked.length > 0 ? `[${gs.targetIdsMasked.join(', ')}]` : ''}
+                                </p>
+                              ))}
+                            </div>
+                          )}
+                          <div className="space-y-0.5 pt-1">
+                            {acc.metaDiagnostic.routes.map((rt, i) => (
+                              <p
+                                key={`${rt.route}-${i}`}
+                                className={rt.status === 'error' ? 'text-red-700' : ''}
+                              >
+                                {rt.route}: {rt.status} ({rt.count})
+                                {rt.error ? ` — ${rt.error}` : ''}
+                              </p>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <div className="mt-4 flex flex-wrap gap-2 border-t border-[#E4DFEE] pt-3">
                     {acc.mode === 'oauth' && isMetaPageProvider && (
                       <button
@@ -469,13 +738,18 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
                       </button>
                     )}
 
-                    {needsMetaPageReconnect && (
+                    {showReconnectButton && (
                       <button
                         type="button"
-                        onClick={() => void startConnectFlow(acc.provider, { rerequest: true })}
+                        onClick={() =>
+                          void startConnectFlow(acc.provider, {
+                            rerequest: true,
+                            reconnectAccountId: acc.id,
+                          })
+                        }
                         className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#A3E635] px-3 text-xs font-bold text-[#140B24] hover:bg-[#84CC16]"
                       >
-                        Reconectar escolhendo Página
+                        {diagButtonLabel}
                       </button>
                     )}
 
@@ -544,48 +818,116 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
       </section>
 
       {/* Meta Authorized Pages Picker Modal */}
-      {pagePickerAccountId && pagePickerProvider && (
+      {(pagePickerAccountId || pagePickerSelectionToken) && pagePickerProvider && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#140B24]/70 p-4">
           <form
             onSubmit={(e) => void handleSaveMetaPages(e)}
             className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white p-6"
           >
             <h3 className="text-xl font-bold text-[#140B24]">
-              {pagePickerProvider === 'facebook'
-                ? 'Escolher Página(s) do Facebook'
-                : 'Escolher Instagram Profissional pela Página'}
+              {pagePickerSelectionToken
+                ? pagePickerProvider === 'facebook'
+                  ? 'Vincular Página(s) do Facebook'
+                  : 'Vincular Instagram(s) de cliente'
+                : pagePickerProvider === 'facebook'
+                  ? 'Escolher Página(s) do Facebook'
+                  : 'Escolher Instagram Profissional pela Página'}
             </h3>
             <p className="mt-1.5 text-sm text-[#584E6E]">
-              {pagePickerProvider === 'facebook'
-                ? 'Marque uma ou mais Páginas administradas. Cada Página selecionada será salva como conta independente com seu próprio Page Access Token.'
-                : 'A Meta vincula contas Instagram Profissionais através de uma Página do Facebook. Marque a(s) conta(s) abaixo.'}
+              {pagePickerSelectionToken
+                ? 'Marque apenas as novas Páginas que deseja adicionar como contas independentes. Suas contas já vinculadas permanecem intactas.'
+                : pagePickerProvider === 'facebook'
+                  ? 'Marque uma ou mais Páginas administradas. Cada Página selecionada será salva como conta independente com seu próprio Page Access Token.'
+                  : 'A Meta vincula contas Instagram Profissionais através de uma Página do Facebook. Marque a(s) conta(s) abaixo.'}
             </p>
 
             {pagePickerLoading ? (
-              <p className="mt-5 text-sm text-[#584E6E]">Consultando Páginas autorizadas em /me/accounts...</p>
+              <p className="mt-5 text-sm text-[#584E6E]">
+                Consultando /me/accounts, Business Portfolio e granular_scopes...
+              </p>
             ) : (
               <div className="mt-4 space-y-2.5">
                 {pagePickerError && (
                   <div className="rounded-xl bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
                     <p>{pagePickerError}</p>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const targetProvider = pagePickerProvider;
-                        setPagePickerAccountId(null);
-                        setPagePickerProvider(null);
-                        void startConnectFlow(targetProvider, { rerequest: true });
-                      }}
-                      className="mt-2 inline-flex min-h-[34px] items-center rounded-lg bg-[#A3E635] px-3 font-bold text-[#140B24] hover:bg-[#84CC16]"
-                    >
-                      Reconectar escolhendo Página
-                    </button>
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetProvider = pagePickerProvider;
+                          const reconnectId = pagePickerSelectionToken ? undefined : pagePickerAccountId || undefined;
+                          closeMetaPagePicker();
+                          void startConnectFlow(targetProvider, {
+                            rerequest: true,
+                            reconnectAccountId: reconnectId,
+                          });
+                        }}
+                        className="inline-flex min-h-[34px] items-center rounded-lg bg-[#A3E635] px-3 font-bold text-[#140B24] hover:bg-[#84CC16]"
+                      >
+                        {pagePickerSelectionToken
+                          ? 'Autorizar escolhendo outra Página'
+                          : 'Reconectar escolhendo Página'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetProvider = pagePickerProvider;
+                          const reconnectId = pagePickerSelectionToken ? undefined : pagePickerAccountId || undefined;
+                          closeMetaPagePicker();
+                          void startConnectFlow(targetProvider, {
+                            rerequest: true,
+                            includeBusiness: true,
+                            reconnectAccountId: reconnectId,
+                          });
+                        }}
+                        className="inline-flex min-h-[34px] items-center rounded-lg border border-amber-300 bg-white px-3 font-semibold text-amber-900 hover:bg-amber-100"
+                      >
+                        Incluir business_management
+                      </button>
+                    </div>
                   </div>
+                )}
+
+                {pagePickerDiagnostic && (
+                  <div className="space-y-1 rounded-xl border border-[#E4DFEE] bg-[#FAFAFA] px-3.5 py-2.5 font-mono text-[11px] text-[#584E6E]">
+                    {pagePickerDiagnostic.routes.length > 0 && (
+                      <p>
+                        Rotas verificadas:{' '}
+                        {pagePickerDiagnostic.routes
+                          .map((r) => `${r.route} (${r.status}:${r.count})`)
+                          .join(' · ')}
+                      </p>
+                    )}
+                    {pagePickerDiagnostic.granularScopes.length > 0 && (
+                      <p className="break-words">
+                        Targets:{' '}
+                        {pagePickerDiagnostic.granularScopes
+                          .map(
+                            (g) =>
+                              `${g.scope}(${g.targetCount}${g.targetIdsMasked.length > 0 ? `: ${g.targetIdsMasked.join(',')}` : ''})`,
+                          )
+                          .join(' · ')}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {pagePickerAlreadyLinkedOnly && pagePickerPages.length > 0 && (
+                  <p className="text-xs font-medium text-[#584E6E]">
+                    As Páginas abaixo já estão conectadas ao painel. Para adicionar a Página de outro cliente,
+                    marque-a na tela de permissões da Meta ao clicar em &ldquo;Autorizar escolhendo outra Página&rdquo;.
+                  </p>
                 )}
 
                 {pagePickerPages.map((pg) => {
                   const ig = pg.instagramBusiness;
                   const disabledForIg = pagePickerProvider === 'instagram' && !ig?.id;
+                  const alreadyLinked = isPickerPageAlreadyLinked(
+                    pg,
+                    pagePickerProvider,
+                    pagePickerAlreadyLinkedPageIds,
+                    pagePickerAlreadyLinkedIgIds,
+                  );
                   const checked = pagePickerSelectedIds.includes(pg.pageId);
                   return (
                     <label
@@ -629,20 +971,45 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
                       <div className="min-w-0 flex-1">
                         {pagePickerProvider === 'facebook' ? (
                           <>
-                            <p className="truncate text-sm font-bold text-[#140B24]">{pg.pageName}</p>
+                            <div className="flex items-center justify-between gap-2">
+                              <p className="truncate text-sm font-bold text-[#140B24]">{pg.pageName}</p>
+                              <span
+                                className={`shrink-0 font-mono text-[10px] font-bold uppercase ${
+                                  alreadyLinked ? 'text-[#15803D]' : 'text-[#5B21B6]'
+                                }`}
+                              >
+                                {alreadyLinked ? 'Já vinculada' : 'Nova Página'}
+                              </span>
+                            </div>
                             <p className="truncate font-mono text-xs text-[#584E6E]">
                               {pg.username ? `@${pg.username} · ` : ''}
-                              Página ID: {pg.pageId}
+                              Página ID: {pg.pageId} · {renderPageSourceLabel(pg.source)}
                             </p>
+                            {pg.tasks && pg.tasks.length > 0 && (
+                              <p className="truncate font-mono text-[11px] text-[#5B21B6]">
+                                Tarefas: {pg.tasks.join(', ')}
+                              </p>
+                            )}
                           </>
                         ) : (
                           <>
-                            <p className="truncate text-sm font-bold text-[#140B24]">
-                              {ig?.name || ig?.username || pg.pageName}
-                            </p>
+                            <div className="flex items-center justify-between gap-2">
+                              <p className="truncate text-sm font-bold text-[#140B24]">
+                                {ig?.name || ig?.username || pg.pageName}
+                              </p>
+                              {ig?.id && (
+                                <span
+                                  className={`shrink-0 font-mono text-[10px] font-bold uppercase ${
+                                    alreadyLinked ? 'text-[#15803D]' : 'text-[#5B21B6]'
+                                  }`}
+                                >
+                                  {alreadyLinked ? 'Já vinculada' : 'Nova conta'}
+                                </span>
+                              )}
+                            </div>
                             <p className="truncate font-mono text-xs text-[#584E6E]">
                               {ig?.id
-                                ? `${ig.username ? `@${ig.username} · ` : ''}IG ID: ${ig.id} (via ${pg.pageName})`
+                                ? `${ig.username ? `@${ig.username} · ` : ''}IG ID: ${ig.id} (via ${pg.pageName} · ${renderPageSourceLabel(pg.source)})`
                                 : `Página "${pg.pageName}" sem Instagram Profissional ligado`}
                             </p>
                           </>
@@ -655,25 +1022,43 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
             )}
 
             <div className="mt-6 flex flex-wrap justify-between gap-2 border-t border-[#E4DFEE] pt-4">
-              <button
-                type="button"
-                onClick={() => {
-                  const targetProvider = pagePickerProvider;
-                  setPagePickerAccountId(null);
-                  setPagePickerProvider(null);
-                  void startConnectFlow(targetProvider, { rerequest: true });
-                }}
-                className="min-h-[42px] rounded-xl border border-[#D8CEF0] bg-[#F4F2F8] px-3.5 py-2 text-xs font-semibold text-[#5B21B6] hover:bg-[#E4DFEE]"
-              >
-                Autorizar outras Páginas na Meta
-              </button>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   onClick={() => {
-                    setPagePickerAccountId(null);
-                    setPagePickerProvider(null);
+                    const targetProvider = pagePickerProvider;
+                    const reconnectId = pagePickerSelectionToken ? undefined : pagePickerAccountId || undefined;
+                    closeMetaPagePicker();
+                    void startConnectFlow(targetProvider, {
+                      rerequest: true,
+                      reconnectAccountId: reconnectId,
+                    });
                   }}
+                  className="min-h-[42px] rounded-xl border border-[#D8CEF0] bg-[#F4F2F8] px-3.5 py-2 text-xs font-semibold text-[#5B21B6] hover:bg-[#E4DFEE]"
+                >
+                  Autorizar outras Páginas na Meta
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetProvider = pagePickerProvider;
+                    const reconnectId = pagePickerSelectionToken ? undefined : pagePickerAccountId || undefined;
+                    closeMetaPagePicker();
+                    void startConnectFlow(targetProvider, {
+                      rerequest: true,
+                      includeBusiness: true,
+                      reconnectAccountId: reconnectId,
+                    });
+                  }}
+                  className="min-h-[42px] rounded-xl border border-[#E4DFEE] bg-white px-3 py-2 text-xs font-semibold text-[#584E6E] hover:bg-[#F4F2F8]"
+                >
+                  Com business_management
+                </button>
+              </div>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={closeMetaPagePicker}
                   className="min-h-[42px] rounded-xl border border-[#E4DFEE] px-4 py-2 text-sm font-semibold text-[#140B24]"
                 >
                   Fechar
@@ -683,7 +1068,11 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
                   disabled={pagePickerSaving || pagePickerSelectedIds.length === 0}
                   className="min-h-[42px] rounded-xl bg-[#A3E635] px-5 py-2 text-sm font-bold text-[#140B24] hover:bg-[#84CC16] disabled:opacity-50"
                 >
-                  {pagePickerSaving ? 'Salvando...' : 'Usar Página(s) selecionada(s)'}
+                  {pagePickerSaving
+                    ? 'Salvando...'
+                    : pagePickerSelectionToken
+                      ? 'Vincular Página(s) selecionada(s)'
+                      : 'Usar Página(s) selecionada(s)'}
                 </button>
               </div>
             </div>

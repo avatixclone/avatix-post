@@ -45,6 +45,53 @@ export interface PublicUser {
   lgpdConsentAt: string;
 }
 
+export type MetaDiscoveryErrorCode =
+  | 'NONE_AUTHORIZED'
+  | 'MISSING_PAGES_MANAGE_POSTS'
+  | 'PAGE_WITHOUT_INSTAGRAM'
+  | 'MISSING_IG_PUBLISH_PERMISSION'
+  | 'TOKEN_EXPIRED'
+  | 'DEV_MODE_OR_APP_REVIEW'
+  | 'OK';
+
+export interface MetaGranularScopeDiagnostic {
+  scope: string;
+  targetIdsMasked: string[];
+  targetCount: number;
+}
+
+export interface MetaRouteDiagnostic {
+  route: string;
+  count: number;
+  status: 'ok' | 'empty' | 'error' | 'skipped';
+  error?: string;
+}
+
+export interface MetaDiscoveryDiagnostic {
+  checkedAt: string;
+  authFlow: 'facebook_oauth_classic' | 'facebook_login_business_config' | 'instagram_login' | 'unknown';
+  usedConfigId?: string;
+  tokenType?: string;
+  isValid?: boolean;
+  longLivedExchanged?: boolean;
+  expiresAt?: string;
+  permissionsGranted: string[];
+  permissionsDeclined: string[];
+  granularScopes: MetaGranularScopeDiagnostic[];
+  routes: MetaRouteDiagnostic[];
+  totalUniquePages: number;
+  pagesWithInstagram: number;
+  diagnosisCode: MetaDiscoveryErrorCode;
+  diagnosisSummary: string;
+  recommendedAction:
+    | 'reconnect_choose_page'
+    | 'reconnect_grant_permission'
+    | 'refresh_account'
+    | 'choose_pages'
+    | 'reconnect_oauth'
+    | 'none';
+}
+
 export interface PublicLinkedAccount {
   id: string;
   provider: SocialProvider;
@@ -55,6 +102,14 @@ export interface PublicLinkedAccount {
   accountType?: AccountType;
   profileFetchError?: string;
   pageId?: string;
+  linkedPageName?: string;
+  igUserId?: string;
+  igUsername?: string;
+  igDisplayName?: string;
+  igAvatarUrl?: string;
+  metaTasks?: string[];
+  metaPermissions?: string[];
+  metaDiagnostic?: MetaDiscoveryDiagnostic;
   status: AccountStatus;
   mode: 'demo' | 'oauth';
   tokenExpiresAt: string;
@@ -233,6 +288,9 @@ export interface MetaAuthorizedPageInfo {
   pageName: string;
   username?: string;
   avatarUrl?: string;
+  source?: 'me_accounts' | 'owned_page' | 'client_page' | 'granular_target' | 'page_token';
+  tasks?: string[];
+  canCreateContent?: boolean;
   instagramBusiness?: {
     id: string;
     username?: string;
@@ -301,6 +359,17 @@ export interface AdminSnapshot {
     createdAt: string;
   }>;
   scheduler: SchedulerStatusSnapshot;
+  metaAccountsDiagnostics?: Array<{
+    accountId: string;
+    userEmail: string;
+    provider: 'facebook' | 'instagram';
+    displayName: string;
+    handle: string;
+    pageId?: string;
+    linkedPageName?: string;
+    igUsername?: string;
+    diagnostic: MetaDiscoveryDiagnostic;
+  }>;
 }
 
 export const PROVIDER_META: Record<

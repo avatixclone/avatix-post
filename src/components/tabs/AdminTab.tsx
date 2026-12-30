@@ -275,6 +275,91 @@ export const AdminTab: React.FC<AdminTabProps> = ({ dashboard, onRefreshDashboar
         )}
       </section>
 
+      {/* Safe Meta OAuth Discovery Diagnostics */}
+      <section className="rounded-2xl border border-[#D8CEF0] bg-white p-5 sm:p-6">
+        <h3 className="text-lg font-bold text-[#140B24]">
+          Diagnóstico Meta OAuth (Facebook & Instagram)
+        </h3>
+        <p className="mt-1 text-xs text-[#584E6E]">
+          Mostra fluxo usado, permissões concedidas/recusadas, target_ids mascarados e retorno de cada
+          rota Graph. Tokens e App Secret nunca são expostos.
+        </p>
+
+        {!adminData.metaAccountsDiagnostics || adminData.metaAccountsDiagnostics.length === 0 ? (
+          <p className="mt-3 text-sm text-[#584E6E]">
+            Nenhuma conta Facebook ou Instagram OAuth diagnosticada ainda. Clique em &quot;Atualizar conta&quot;
+            ou &quot;Re-testar descoberta&quot; na aba Contas.
+          </p>
+        ) : (
+          <div className="mt-4 grid gap-3 lg:grid-cols-2">
+            {adminData.metaAccountsDiagnostics.map((item) => (
+              <div
+                key={item.accountId}
+                className="rounded-xl border border-[#E4DFEE] bg-[#FAFAFA] p-4 space-y-2"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-bold text-[#140B24]">
+                      {item.provider.toUpperCase()} · {item.displayName} ({item.handle})
+                    </p>
+                    <p className="text-xs text-[#584E6E]">
+                      {item.userEmail}
+                      {item.linkedPageName ? ` · Página: ${item.linkedPageName}` : ''}
+                      {item.igUsername ? ` · @${item.igUsername}` : ''}
+                    </p>
+                  </div>
+                  <span
+                    className={`shrink-0 font-mono text-[11px] font-bold ${
+                      item.diagnostic.diagnosisCode === 'OK' ? 'text-[#15803D]' : 'text-amber-700'
+                    }`}
+                  >
+                    {item.diagnostic.diagnosisCode}
+                  </span>
+                </div>
+
+                <p className="text-xs text-[#1B1429]">{item.diagnostic.diagnosisSummary}</p>
+
+                <div className="space-y-1 font-mono text-[11px] text-[#584E6E]">
+                  <p>
+                    Fluxo: {item.diagnostic.authFlow} · Token: {item.diagnostic.tokenType || 'N/D'} ·
+                    Long-lived: {item.diagnostic.longLivedExchanged ? 'Sim' : 'Não'}
+                  </p>
+                  <p className="break-words">
+                    Concedidas: {item.diagnostic.permissionsGranted.join(', ') || 'nenhuma'}
+                  </p>
+                  {item.diagnostic.permissionsDeclined.length > 0 && (
+                    <p className="text-red-700 break-words">
+                      Recusadas: {item.diagnostic.permissionsDeclined.join(', ')}
+                    </p>
+                  )}
+                  {item.diagnostic.granularScopes.length > 0 && (
+                    <div>
+                      {item.diagnostic.granularScopes.map((gs, idx) => (
+                        <p key={`${gs.scope}-${idx}`}>
+                          {gs.scope}: {gs.targetCount} target(s){' '}
+                          {gs.targetIdsMasked.length > 0 ? `[${gs.targetIdsMasked.join(', ')}]` : ''}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                  <div>
+                    {item.diagnostic.routes.map((rt, idx) => (
+                      <p
+                        key={`${rt.route}-${idx}`}
+                        className={rt.status === 'error' ? 'text-red-700' : ''}
+                      >
+                        {rt.route}: {rt.status} ({rt.count})
+                        {rt.error ? ` — ${rt.error}` : ''}
+                      </p>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
       {/* Editable Plans */}
       <section className="rounded-2xl border border-[#E4DFEE] bg-white p-5 sm:p-6">
         <h3 className="text-lg font-bold text-[#140B24]">Planos e preços (editáveis)</h3>

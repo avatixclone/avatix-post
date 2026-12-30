@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { McpAuditLogEntry } from '../src/types.ts';
+import type { McpAuditLogEntry, MetaDiscoveryDiagnostic } from '../src/types.ts';
 import { hashPassword, newId } from './crypto.ts';
 import type { VerifiedFirebaseUser } from './firebaseAuth.ts';
 import {
@@ -88,7 +88,39 @@ function buildUserDocPayload(user: StoredUser): Record<string, unknown> {
   };
 }
 
+function sanitizeMetaDiagnostic(diag?: MetaDiscoveryDiagnostic): Record<string, unknown> | undefined {
+  if (!diag) return undefined;
+  return {
+    checkedAt: String(diag.checkedAt || '').slice(0, 64),
+    authFlow: String(diag.authFlow || 'unknown').slice(0, 48),
+    ...(diag.usedConfigId ? { usedConfigId: String(diag.usedConfigId).slice(0, 80) } : {}),
+    ...(diag.tokenType ? { tokenType: String(diag.tokenType).slice(0, 32) } : {}),
+    ...(diag.isValid !== undefined ? { isValid: Boolean(diag.isValid) } : {}),
+    ...(diag.longLivedExchanged !== undefined ? { longLivedExchanged: Boolean(diag.longLivedExchanged) } : {}),
+    ...(diag.expiresAt ? { expiresAt: String(diag.expiresAt).slice(0, 64) } : {}),
+    permissionsGranted: (diag.permissionsGranted || []).slice(0, 40).map((s) => String(s).slice(0, 80)),
+    permissionsDeclined: (diag.permissionsDeclined || []).slice(0, 40).map((s) => String(s).slice(0, 80)),
+    granularScopes: (diag.granularScopes || []).slice(0, 25).map((gs) => ({
+      scope: String(gs.scope || '').slice(0, 80),
+      targetIdsMasked: (gs.targetIdsMasked || []).slice(0, 25).map((id) => String(id).slice(0, 40)),
+      targetCount: Number(gs.targetCount || 0),
+    })),
+    routes: (diag.routes || []).slice(0, 20).map((r) => ({
+      route: String(r.route || '').slice(0, 100),
+      count: Number(r.count || 0),
+      status: String(r.status || 'empty').slice(0, 16),
+      ...(r.error ? { error: String(r.error).slice(0, 260) } : {}),
+    })),
+    totalUniquePages: Number(diag.totalUniquePages || 0),
+    pagesWithInstagram: Number(diag.pagesWithInstagram || 0),
+    diagnosisCode: String(diag.diagnosisCode || 'OK').slice(0, 48),
+    diagnosisSummary: String(diag.diagnosisSummary || '').slice(0, 400),
+    recommendedAction: String(diag.recommendedAction || 'none').slice(0, 48),
+  };
+}
+
 function buildAccountDocPayload(account: StoredAccount): Record<string, unknown> {
+  const safeDiag = sanitizeMetaDiagnostic(account.metaDiagnostic);
   return {
     id: account.id,
     userId: account.userId,
@@ -103,6 +135,16 @@ function buildAccountDocPayload(account: StoredAccount): Record<string, unknown>
     ...(account.encryptedPageAccessToken
       ? { encryptedPageAccessToken: account.encryptedPageAccessToken.slice(0, 8192) }
       : {}),
+    ...(account.linkedPageName ? { linkedPageName: account.linkedPageName.slice(0, 120) } : {}),
+    ...(account.igUserId ? { igUserId: account.igUserId.slice(0, 160) } : {}),
+    ...(account.igUsername ? { igUsername: account.igUsername.slice(0, 100) } : {}),
+    ...(account.igDisplayName ? { igDisplayName: account.igDisplayName.slice(0, 120) } : {}),
+    ...(account.igAvatarUrl ? { igAvatarUrl: account.igAvatarUrl.slice(0, 1024) } : {}),
+    ...(account.metaTasks ? { metaTasks: account.metaTasks.slice(0, 20).map((t) => String(t).slice(0, 48)) } : {}),
+    ...(account.metaPermissions
+      ? { metaPermissions: account.metaPermissions.slice(0, 40).map((p) => String(p).slice(0, 80)) }
+      : {}),
+    ...(safeDiag ? { metaDiagnostic: safeDiag } : {}),
     status: account.status,
     mode: account.mode,
     encryptedAccessToken: account.encryptedAccessToken,
@@ -460,6 +502,7 @@ export async function persistAccountToFirestore(
   if (isNew) {
     await fsCreateDoc(idToken, path, buildAccountDocPayload(account), ['createdAt', 'updatedAt']);
   } else {
+    const safeDiag = sanitizeMetaDiagnostic(account.metaDiagnostic);
     await fsUpdateDoc(idToken, path, {
       handle: account.handle.slice(0, 100),
       displayName: account.displayName.slice(0, 120),
@@ -471,6 +514,16 @@ export async function persistAccountToFirestore(
       ...(account.encryptedPageAccessToken
         ? { encryptedPageAccessToken: account.encryptedPageAccessToken.slice(0, 8192) }
         : {}),
+      linkedPageName: account.linkedPageName ? account.linkedPageName.slice(0, 120) : '',
+      igUserId: account.igUserId ? account.igUserId.slice(0, 160) : '',
+      igUsername: account.igUsername ? account.igUsername.slice(0, 100) : '',
+      igDisplayName: account.igDisplayName ? account.igDisplayName.slice(0, 120) : '',
+      ...(account.igAvatarUrl ? { igAvatarUrl: account.igAvatarUrl.slice(0, 1024) } : {}),
+      ...(account.metaTasks ? { metaTasks: account.metaTasks.slice(0, 20).map((t) => String(t).slice(0, 48)) } : {}),
+      ...(account.metaPermissions
+        ? { metaPermissions: account.metaPermissions.slice(0, 40).map((p) => String(p).slice(0, 80)) }
+        : {}),
+      ...(safeDiag ? { metaDiagnostic: safeDiag } : {}),
       status: account.status,
       mode: account.mode,
       encryptedAccessToken: account.encryptedAccessToken,

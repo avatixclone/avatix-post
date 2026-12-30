@@ -470,6 +470,11 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
                                   mode={r.mode}
                                   size="sm"
                                 />
+                                {(r.provider === 'facebook' || r.provider === 'instagram') && acc?.linkedPageName && (
+                                  <p className="mt-1 font-mono text-[11px] text-[#5B21B6]">
+                                    Página vinculada: {acc.linkedPageName}
+                                  </p>
+                                )}
                                 {r.status === 'failed' && r.error && (
                                   <p className="mt-1.5 text-xs text-red-700">
                                     {r.errorCode ? `[${r.errorCode}] ` : ''}
@@ -689,15 +694,16 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
                       <div key={id}>
                         <label className="block text-xs font-medium text-[#140B24]">
                           {PROVIDER_META[acc.provider].shortName} · {acc.displayName} ({acc.handle} ·{' '}
-                          {formatAccountTypeLabel(acc.accountType, acc.provider)})
+                          {formatAccountTypeLabel(acc.accountType, acc.provider)}
+                          {acc.linkedPageName ? ` · Página: ${acc.linkedPageName}` : ''})
                         </label>
                         <input
                           type="text"
-                          value={editNetworkCaptions[acc.provider] || ''}
+                          value={editNetworkCaptions[id] ?? editNetworkCaptions[acc.provider] ?? ''}
                           onChange={(e) =>
                             setEditNetworkCaptions((prev) => ({
                               ...prev,
-                              [acc.provider]: e.target.value,
+                              [id]: e.target.value,
                             }))
                           }
                           placeholder="Usa a legenda geral se ficar em branco"

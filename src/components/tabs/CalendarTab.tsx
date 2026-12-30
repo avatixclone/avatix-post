@@ -1,6 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Calendar as CalendarIcon, ChevronLeft, ChevronRight, Hash, Sparkles } from 'lucide-react';
-import { type DashboardSnapshot } from '../../types';
+import { type DashboardSnapshot, type PublicLinkedAccount } from '../../types';
 import { apiRequest, toSaoPauloDateKey } from '../../lib/api';
 import { AccountBadge } from '../AccountBadge';
 
@@ -26,8 +26,13 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
   const [timeStr, setTimeStr] = useState('08:00');
   const [baseCaption, setBaseCaption] = useState('');
   const [aiGenerated, setAiGenerated] = useState(false);
+  const socialAccounts = useMemo(
+    () => dashboard.accounts.filter((a) => a.provider !== 'google_drive'),
+    [dashboard.accounts],
+  );
+  const initializedAccountsRef = useRef(socialAccounts.length > 0);
   const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>(() =>
-    dashboard.accounts.filter((a) => a.provider !== 'google_drive').map((a) => a.id),
+    socialAccounts.map((a) => a.id),
   );
   const [newHashtagName, setNewHashtagName] = useState('');
   const [newHashtagTags, setNewHashtagTags] = useState('');
@@ -35,7 +40,64 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
   const [feedback, setFeedback] = useState('');
   const [error, setError] = useState('');
 
-  const socialAccounts = dashboard.accounts.filter((a) => a.provider !== 'google_drive');
+  useEffect(() => {
+    const validIds = new Set(socialAccounts.map((a) => a.id));
+    if (!initializedAccountsRef.current && socialAccounts.length > 0) {
+      initializedAccountsRef.current = true;
+      setSelectedAccountIds(socialAccounts.map((a) => a.id));
+      return;
+    }
+    setSelectedAccountIds((prev) => prev.filter((id) => validIds.has(id)));
+  }, [socialAccounts]);
+
+  const accountGroups = useMemo(() => {
+    const groupsMap = new Map<
+      string,
+      { key: string; title: string; subtitle: string; accounts: PublicLinkedAccount[] }
+    >();
+    const otherAccounts: PublicLinkedAccount[] = [];
+
+    for (const acc of socialAccounts) {
+      if (acc.provider === 'facebook' || acc.provider === 'instagram') {
+        const pageTitle =
+          acc.linkedPageName ||
+          (acc.provider === 'facebook' && acc.pageId ? acc.displayName : undefined);
+        const key = acc.pageId
+          ? `meta_page:${acc.pageId}`
+          : pageTitle
+            ? `meta_name:${pageTitle.toLowerCase().trim()}`
+            : `meta_single:${acc.id}`;
+        const existing = groupsMap.get(key);
+        if (existing) {
+          existing.accounts.push(acc);
+          if (acc.linkedPageName && existing.title.startsWith('Instagram')) {
+            existing.title = acc.linkedPageName;
+          }
+        } else {
+          groupsMap.set(key, {
+            key,
+            title: pageTitle || `${acc.displayName} (sem Página vinculada)`,
+            subtitle: pageTitle ? 'Cliente / Página Meta' : 'Conta Meta sem Página',
+            accounts: [acc],
+          });
+        }
+      } else {
+        otherAccounts.push(acc);
+      }
+    }
+
+    const result = Array.from(groupsMap.values());
+    if (otherAccounts.length > 0) {
+      result.push({
+        key: 'other_networks',
+        title: 'Outras redes sociais',
+        subtitle: 'Threads · YouTube · LinkedIn · TikTok',
+        accounts: otherAccounts,
+      });
+    }
+    return result;
+  }, [socialAccounts]);
+
   const pendingMedia = dashboard.media.filter((m) => m.hasOriginalFile);
   const scheduledMediaIds = new Set(
     dashboard.posts.filter((p) => p.status !== 'published').map((p) => p.mediaId),
@@ -310,7 +372,30 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
           </div>
 
           <div className="mt-4">
-            <span className="block text-xs font-semibold text-[#584E6E]">Contas de destino</span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[#584E6E]">
+                Contas de destino ({selectedAccountIds.length}/{socialAccounts.length})
+              </span>
+              {socialAccounts.length > 1 && (
+                <div className="flex items-center gap-2 text-[11px] font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedAccountIds(socialAccounts.map((a) => a.id))}
+                    className="text-[#5B21B6] hover:underline"
+                  >
+                    Marcar todas
+                  </button>
+                  <span className="text-[#C9BEE0]" aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedAccountIds([])}
+                    className="text-[#584E6E] hover:text-[#140B24] hover:underline"
+                  >
+                    Limpar
+                  </button>
+                </div>
+              )}
+            </div>
             {socialAccounts.length === 0 ? (
               <div className="mt-2 rounded-xl bg-[#F4F2F8] p-3 text-sm text-[#584E6E]">
                 Nenhuma rede vinculada ainda.{' '}
@@ -323,31 +408,84 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
                 </button>
               </div>
             ) : (
-              <div className="mt-2 grid gap-2 sm:grid-cols-1">
-                {socialAccounts.map((acc) => {
-                  const active = selectedAccountIds.includes(acc.id);
+              <div className="mt-2 space-y-3">
+                {accountGroups.map((group) => {
+                  const groupIds = group.accounts.map((a) => a.id);
+                  const allGroupSelected = groupIds.every((id) => selectedAccountIds.includes(id));
                   return (
-                    <button
-                      key={acc.id}
-                      type="button"
-                      onClick={() => toggleAccount(acc.id)}
-                      className={`w-full rounded-xl border px-3 py-2 transition-colors ${
-                        active
-                          ? 'border-[#5B21B6] bg-[#5B21B6] text-white'
-                          : 'border-[#E4DFEE] bg-white text-[#140B24] hover:bg-[#F4F2F8]'
-                      }`}
+                    <div
+                      key={group.key}
+                      className="rounded-xl border border-[#E4DFEE] bg-[#FAFAFA] p-2.5"
                     >
-                      <AccountBadge
-                        provider={acc.provider}
-                        displayName={acc.displayName}
-                        handle={acc.handle}
-                        avatarUrl={acc.avatarUrl}
-                        accountType={acc.accountType}
-                        mode={acc.mode}
-                        size="sm"
-                        inverted={active}
-                      />
-                    </button>
+                      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-0.5">
+                        <div className="min-w-0">
+                          <p className="truncate text-xs font-bold text-[#140B24]">{group.title}</p>
+                          <p className="text-[10px] font-medium text-[#584E6E]">{group.subtitle}</p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2 text-[11px] font-semibold">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedAccountIds(groupIds)}
+                            className="text-[#5B21B6] hover:underline"
+                          >
+                            Só este grupo
+                          </button>
+                          <span className="text-[#C9BEE0]" aria-hidden="true">·</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedAccountIds((prev) =>
+                                allGroupSelected
+                                  ? prev.filter((id) => !groupIds.includes(id))
+                                  : Array.from(new Set([...prev, ...groupIds])),
+                              )
+                            }
+                            className="text-[#584E6E] hover:text-[#140B24] hover:underline"
+                          >
+                            {allGroupSelected ? 'Desmarcar' : 'Marcar'}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid gap-1.5">
+                        {group.accounts.map((acc) => {
+                          const active = selectedAccountIds.includes(acc.id);
+                          return (
+                            <button
+                              key={acc.id}
+                              type="button"
+                              onClick={() => toggleAccount(acc.id)}
+                              className={`w-full rounded-xl border px-3 py-2 text-left transition-colors ${
+                                active
+                                  ? 'border-[#5B21B6] bg-[#5B21B6] text-white'
+                                  : 'border-[#E4DFEE] bg-white text-[#140B24] hover:bg-[#F4F2F8]'
+                              }`}
+                            >
+                              <AccountBadge
+                                provider={acc.provider}
+                                displayName={acc.displayName}
+                                handle={acc.handle}
+                                avatarUrl={acc.avatarUrl}
+                                accountType={acc.accountType}
+                                mode={acc.mode}
+                                size="sm"
+                                inverted={active}
+                              />
+                              {(acc.provider === 'facebook' || acc.provider === 'instagram') &&
+                                acc.linkedPageName && (
+                                  <p
+                                    className={`mt-1 truncate pl-9 font-mono text-[10px] ${
+                                      active ? 'text-white/80' : 'text-[#5B21B6]'
+                                    }`}
+                                  >
+                                    Página vinculada: {acc.linkedPageName}
+                                  </p>
+                                )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
                   );
                 })}
               </div>

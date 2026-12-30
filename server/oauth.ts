@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
 import type { Request } from 'express';
-import type { SocialProvider } from '../src/types.ts';
-import { fetchAccountProfile, type FetchedAccountProfile } from './socialApi.ts';
+import type { MetaDiscoveryDiagnostic, SocialProvider } from '../src/types.ts';
+import { fetchAccountProfile, type FetchedAccountProfile, type MetaAuthorizedPage } from './socialApi.ts';
 
 export type OAuthPurpose = SocialProvider | 'google_login';
+
+type MetaAuthFlow = 'facebook_oauth_classic' | 'facebook_login_business_config' | 'instagram_login' | 'unknown';
 
 interface OAuthStateEntry {
   userId: string;
@@ -12,6 +14,24 @@ interface OAuthStateEntry {
   codeVerifier: string;
   redirectUri: string;
   firebaseIdToken?: string;
+  metaAuthFlow?: MetaAuthFlow;
+  usedConfigId?: string;
+  connectIntent?: 'new' | 'reconnect';
+  reconnectAccountId?: string;
+  expiresAt: number;
+}
+
+export interface MetaSelectionSession {
+  token: string;
+  userId: string;
+  provider: 'facebook' | 'instagram';
+  encryptedAccessToken: string;
+  encryptedRefreshToken: string;
+  tokenExpiresAt: string;
+  pages: MetaAuthorizedPage[];
+  diagnostic: MetaDiscoveryDiagnostic;
+  alreadyLinkedOnly?: boolean;
+  message?: string;
   expiresAt: number;
 }
 
@@ -20,13 +40,94 @@ const MAX_STATE_ENTRIES = 500;
 
 const globalRef = globalThis as unknown as {
   __avatixOauthStates?: Map<string, OAuthStateEntry>;
+  __avatixMetaSelections?: Map<string, MetaSelectionSession>;
 };
+
+function getSelectionStore(): Map<string, MetaSelectionSession> {
+  if (!globalRef.__avatixMetaSelections) {
+    globalRef.__avatixMetaSelections = new Map<string, MetaSelectionSession>();
+  }
+  return globalRef.__avatixMetaSelections;
+}
+
+export function createMetaSelectionSession(
+  data: Omit<MetaSelectionSession, 'token' | 'expiresAt'>,
+): MetaSelectionSession {
+  const store = getSelectionStore();
+  const now = Date.now();
+  for (const [k, v] of store.entries()) {
+    if (v.expiresAt <= now) store.delete(k);
+  }
+  if (store.size >= 200) {
+    const first = store.keys().next().value;
+    if (first) store.delete(first);
+  }
+  const token = crypto.randomBytes(18).toString('base64url');
+  const session: MetaSelectionSession = {
+    ...data,
+    token,
+    expiresAt: now + STATE_TTL_MS,
+  };
+  store.set(token, session);
+  return session;
+}
+
+export function getMetaSelectionSession(token: string, userId: string): MetaSelectionSession | null {
+  const store = getSelectionStore();
+  const session = store.get(token);
+  if (!session) return null;
+  if (session.expiresAt <= Date.now()) {
+    store.delete(token);
+    return null;
+  }
+  if (session.userId !== userId) return null;
+  return session;
+}
+
+export function deleteMetaSelectionSession(token: string): void {
+  getSelectionStore().delete(token);
+}
 
 function getStateStore(): Map<string, OAuthStateEntry> {
   if (!globalRef.__avatixOauthStates) {
     globalRef.__avatixOauthStates = new Map<string, OAuthStateEntry>();
   }
   return globalRef.__avatixOauthStates;
+}
+
+function getMetaOAuthBases() {
+  return {
+    graphFb: (process.env.AVATIX_FACEBOOK_GRAPH_BASE || 'https://graph.facebook.com/v21.0').replace(/\/+$/, ''),
+    graphIg: (process.env.AVATIX_INSTAGRAM_GRAPH_BASE || 'https://graph.instagram.com').replace(/\/+$/, ''),
+    igApi: (process.env.AVATIX_INSTAGRAM_API_BASE || 'https://api.instagram.com').replace(/\/+$/, ''),
+  };
+}
+
+export function getMetaConfigId(provider: SocialProvider): string {
+  if (provider === 'facebook') {
+    return (
+      process.env.META_FACEBOOK_LOGIN_CONFIG_ID?.trim() ||
+      process.env.META_LOGIN_CONFIG_ID?.trim() ||
+      ''
+    );
+  }
+  if (provider === 'instagram') {
+    return (
+      process.env.META_INSTAGRAM_LOGIN_CONFIG_ID?.trim() ||
+      process.env.META_LOGIN_CONFIG_ID?.trim() ||
+      ''
+    );
+  }
+  return '';
+}
+
+export function shouldUseInstagramDirectLogin(): boolean {
+  const igId = process.env.INSTAGRAM_APP_ID?.trim();
+  const igSecret = process.env.INSTAGRAM_APP_SECRET?.trim();
+  if (!igId || !igSecret) return false;
+  if (process.env.INSTAGRAM_USE_IG_LOGIN?.trim().toLowerCase() === 'true') return true;
+  const metaConfigured = Boolean(process.env.META_APP_ID?.trim() && process.env.META_APP_SECRET?.trim());
+  return !metaConfigured;
 }
 
 export function getAppBaseUrl(req?: Request): string {
@@ -58,6 +159,11 @@ export function getCallbackUrl(provider?: OAuthPurpose, req?: Request): string {
     if (customTiktokRedirect) return customTiktokRedirect;
     return `${baseUrl}/api/auth/tiktok/callback`;
   }
+  if (provider === 'instagram' && shouldUseInstagramDirectLogin()) {
+    const customIgRedirect = process.env.INSTAGRAM_LOGIN_REDIRECT_URI?.trim();
+    if (customIgRedirect) return customIgRedirect;
+    return `${baseUrl}/auth/callback`;
+  }
   if (provider === 'google_login') {
     const customGoogleRedirect = process.env.GOOGLE_LOGIN_REDIRECT_URI?.trim();
     if (customGoogleRedirect) return customGoogleRedirect;
@@ -81,6 +187,11 @@ export function getProviderEnv(provider: OAuthPurpose): {
   clientId: string;
   clientSecret: string;
 } {
+  if (provider === 'instagram' && shouldUseInstagramDirectLogin()) {
+    const clientId = process.env.INSTAGRAM_APP_ID?.trim() || '';
+    const clientSecret = process.env.INSTAGRAM_APP_SECRET?.trim() || '';
+    return { configured: Boolean(clientId && clientSecret), clientId, clientSecret };
+  }
   if (provider === 'instagram' || provider === 'facebook') {
     const clientId = process.env.META_APP_ID?.trim() || '';
     const clientSecret = process.env.META_APP_SECRET?.trim() || '';
@@ -111,6 +222,9 @@ export function buildAuthorizationUrl(params: {
   userId: string;
   firebaseIdToken?: string;
   rerequest?: boolean;
+  includeBusiness?: boolean;
+  connectIntent?: 'new' | 'reconnect';
+  reconnectAccountId?: string;
   req?: Request;
 }): { configured: boolean; url?: string; nonce?: string; redirectUri: string; reason?: string } {
   const env = getProviderEnv(params.provider);
@@ -143,6 +257,21 @@ export function buildAuthorizationUrl(params: {
   const nonce = crypto.randomBytes(24).toString('base64url');
   const pkce = createPkcePair();
 
+  let metaAuthFlow: MetaAuthFlow | undefined;
+  let usedConfigId: string | undefined;
+
+  if (params.provider === 'instagram' && shouldUseInstagramDirectLogin()) {
+    metaAuthFlow = 'instagram_login';
+  } else if (params.provider === 'instagram' || params.provider === 'facebook') {
+    const cfgId = getMetaConfigId(params.provider);
+    if (cfgId) {
+      metaAuthFlow = 'facebook_login_business_config';
+      usedConfigId = cfgId;
+    } else {
+      metaAuthFlow = 'facebook_oauth_classic';
+    }
+  }
+
   store.set(state, {
     userId: params.userId,
     provider: params.provider,
@@ -150,23 +279,55 @@ export function buildAuthorizationUrl(params: {
     codeVerifier: pkce.verifier,
     redirectUri,
     firebaseIdToken: params.firebaseIdToken,
+    metaAuthFlow,
+    usedConfigId,
+    connectIntent: params.connectIntent,
+    reconnectAccountId: params.reconnectAccountId,
     expiresAt: now + STATE_TTL_MS,
   });
 
   let url = '';
-  if (params.provider === 'instagram' || params.provider === 'facebook') {
-    const scope =
-      params.provider === 'instagram'
-        ? 'instagram_basic,instagram_content_publish,pages_show_list,pages_read_engagement'
-        : 'pages_show_list,pages_manage_posts,pages_read_engagement';
+  if (params.provider === 'instagram' && metaAuthFlow === 'instagram_login') {
     const qs = new URLSearchParams({
       client_id: env.clientId,
       redirect_uri: redirectUri,
       response_type: 'code',
-      scope,
+      scope: 'instagram_business_basic,instagram_business_content_publish',
+      state,
+    });
+    url = `https://www.instagram.com/oauth/authorize?${qs.toString()}`;
+  } else if (params.provider === 'instagram' || params.provider === 'facebook') {
+    const includeBusiness =
+      Boolean(params.includeBusiness) ||
+      process.env.META_INCLUDE_BUSINESS_MANAGEMENT?.trim().toLowerCase() === 'true';
+
+    const baseScopes =
+      params.provider === 'instagram'
+        ? ['instagram_basic', 'instagram_content_publish', 'pages_show_list', 'pages_read_engagement']
+        : ['pages_show_list', 'pages_manage_posts', 'pages_read_engagement'];
+    if (includeBusiness) {
+      baseScopes.push('business_management');
+    }
+
+    const qs = new URLSearchParams({
+      client_id: env.clientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      return_scopes: 'true',
       state,
       ...(params.rerequest ? { auth_type: 'rerequest' } : {}),
     });
+
+    if (usedConfigId) {
+      qs.set('config_id', usedConfigId);
+      qs.set('override_default_response_type', 'true');
+      if (process.env.META_SEND_SCOPE_WITH_CONFIG_ID?.trim().toLowerCase() === 'true') {
+        qs.set('scope', baseScopes.join(','));
+      }
+    } else {
+      qs.set('scope', baseScopes.join(','));
+    }
+
     url = `https://www.facebook.com/v21.0/dialog/oauth?${qs.toString()}`;
   } else if (params.provider === 'threads') {
     const qs = new URLSearchParams({
@@ -305,6 +466,13 @@ export async function exchangeCodeForTokens(params: {
   code: string;
   redirectUri: string;
   codeVerifier: string;
+  metaAuthFlow?: MetaAuthFlow;
+  usedConfigId?: string;
+  preferredPageId?: string;
+  existingPageIds?: string[];
+  connectIntent?: 'new' | 'reconnect';
+  knownPageIds?: string[];
+  knownIgIds?: string[];
 }): Promise<{
   accessToken: string;
   refreshToken: string;
@@ -316,25 +484,87 @@ export async function exchangeCodeForTokens(params: {
     throw new Error('Credenciais OAuth não configuradas.');
   }
 
+  const metaBases = getMetaOAuthBases();
   let accessToken = '';
   let refreshToken = '';
   let expiresInSec = 60 * 24 * 3600;
+  let longLivedExchanged: boolean | undefined;
 
-  if (params.provider === 'instagram' || params.provider === 'facebook') {
+  if (params.provider === 'instagram' && params.metaAuthFlow === 'instagram_login') {
+    const body = new URLSearchParams({
+      client_id: env.clientId,
+      client_secret: env.clientSecret,
+      grant_type: 'authorization_code',
+      redirect_uri: params.redirectUri,
+      code: params.code,
+    });
+    const res = await fetch(`${metaBases.igApi}/oauth/access_token`, { method: 'POST', body });
+    const data = (await res.json()) as {
+      access_token?: string;
+      user_id?: string | number;
+      error_message?: string;
+    };
+    if (!res.ok || !data.access_token) {
+      throw new Error(data.error_message || 'Falha ao trocar código do Instagram Login.');
+    }
+    accessToken = data.access_token;
+    refreshToken = data.access_token;
+    expiresInSec = 3600;
+    longLivedExchanged = false;
+
+    try {
+      const longQs = new URLSearchParams({
+        grant_type: 'ig_exchange_token',
+        client_secret: env.clientSecret,
+        access_token: accessToken,
+      });
+      const longRes = await fetch(`${metaBases.graphIg}/access_token?${longQs.toString()}`);
+      const longData = (await longRes.json()) as { access_token?: string; expires_in?: number };
+      if (longRes.ok && longData.access_token) {
+        accessToken = longData.access_token;
+        refreshToken = longData.access_token;
+        expiresInSec = longData.expires_in || 60 * 24 * 3600;
+        longLivedExchanged = true;
+      }
+    } catch {
+      // Keep short-lived token if long-lived exchange fails
+    }
+  } else if (params.provider === 'instagram' || params.provider === 'facebook') {
     const qs = new URLSearchParams({
       client_id: env.clientId,
       client_secret: env.clientSecret,
       redirect_uri: params.redirectUri,
       code: params.code,
     });
-    const res = await fetch(`https://graph.facebook.com/v21.0/oauth/access_token?${qs.toString()}`);
+    const res = await fetch(`${metaBases.graphFb}/oauth/access_token?${qs.toString()}`);
     const data = (await res.json()) as { access_token?: string; expires_in?: number; error?: { message?: string } };
     if (!res.ok || !data.access_token) {
       throw new Error(data.error?.message || 'Falha ao trocar código Meta.');
     }
     accessToken = data.access_token;
     refreshToken = data.access_token;
-    expiresInSec = data.expires_in || 60 * 24 * 3600;
+    expiresInSec = data.expires_in || 3600;
+    longLivedExchanged = false;
+
+    // Exchange immediately for long-lived 60-day user token BEFORE discovering Pages & IG
+    try {
+      const longQs = new URLSearchParams({
+        grant_type: 'fb_exchange_token',
+        client_id: env.clientId,
+        client_secret: env.clientSecret,
+        fb_exchange_token: accessToken,
+      });
+      const longRes = await fetch(`${metaBases.graphFb}/oauth/access_token?${longQs.toString()}`);
+      const longData = (await longRes.json()) as { access_token?: string; expires_in?: number };
+      if (longRes.ok && longData.access_token) {
+        accessToken = longData.access_token;
+        refreshToken = longData.access_token;
+        expiresInSec = longData.expires_in || 60 * 24 * 3600;
+        longLivedExchanged = true;
+      }
+    } catch {
+      // Keep initial token safely if exchange temporarily failed
+    }
   } else if (params.provider === 'threads') {
     const body = new URLSearchParams({
       client_id: env.clientId,
@@ -431,7 +661,16 @@ export async function exchangeCodeForTokens(params: {
     expiresInSec = data.expires_in || 60 * 24 * 3600;
   }
 
-  const profile = await fetchAccountProfile(params.provider, accessToken);
+  const profile = await fetchAccountProfile(params.provider, accessToken, {
+    preferredPageId: params.preferredPageId,
+    existingPageIds: params.existingPageIds,
+    connectIntent: params.connectIntent,
+    knownPageIds: params.knownPageIds,
+    knownIgIds: params.knownIgIds,
+    authFlow: params.metaAuthFlow,
+    usedConfigId: params.usedConfigId,
+    longLivedExchanged,
+  });
   return { accessToken, refreshToken, expiresInSec, profile };
 }
 
@@ -439,9 +678,12 @@ export async function refreshProviderToken(params: {
   provider: SocialProvider;
   refreshToken: string;
   currentAccessToken: string;
+  metaAuthFlow?: MetaAuthFlow;
 }): Promise<{ accessToken: string; refreshToken: string; expiresInSec: number } | null> {
   const env = getProviderEnv(params.provider);
   if (!env.configured) return null;
+
+  const metaBases = getMetaOAuthBases();
 
   try {
     if (params.provider === 'youtube' || params.provider === 'google_drive') {
@@ -525,6 +767,21 @@ export async function refreshProviderToken(params: {
       };
     }
 
+    if (params.provider === 'instagram' && params.metaAuthFlow === 'instagram_login') {
+      const qs = new URLSearchParams({
+        grant_type: 'ig_refresh_token',
+        access_token: params.currentAccessToken,
+      });
+      const res = await fetch(`${metaBases.graphIg}/refresh_access_token?${qs.toString()}`);
+      const data = (await res.json()) as { access_token?: string; expires_in?: number };
+      if (!res.ok || !data.access_token) return null;
+      return {
+        accessToken: data.access_token,
+        refreshToken: data.access_token,
+        expiresInSec: data.expires_in || 60 * 24 * 3600,
+      };
+    }
+
     // Instagram / Facebook long-lived token exchange
     const qs = new URLSearchParams({
       grant_type: 'fb_exchange_token',
@@ -532,7 +789,7 @@ export async function refreshProviderToken(params: {
       client_secret: env.clientSecret,
       fb_exchange_token: params.currentAccessToken,
     });
-    const res = await fetch(`https://graph.facebook.com/v21.0/oauth/access_token?${qs.toString()}`);
+    const res = await fetch(`${metaBases.graphFb}/oauth/access_token?${qs.toString()}`);
     const data = (await res.json()) as { access_token?: string; expires_in?: number };
     if (!res.ok || !data.access_token) return null;
     return {

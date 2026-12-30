@@ -4,6 +4,7 @@ import type {
   AccountStatus,
   McpAuditLogEntry,
   McpScope,
+  MetaDiscoveryDiagnostic,
   Plan,
   PostResult,
   PostStatus,
@@ -47,6 +48,14 @@ export interface StoredAccount {
   profileFetchError?: string;
   pageId?: string;
   encryptedPageAccessToken?: string;
+  linkedPageName?: string;
+  igUserId?: string;
+  igUsername?: string;
+  igDisplayName?: string;
+  igAvatarUrl?: string;
+  metaTasks?: string[];
+  metaPermissions?: string[];
+  metaDiagnostic?: MetaDiscoveryDiagnostic;
   status: AccountStatus;
   mode: 'demo' | 'oauth';
   encryptedAccessToken: string;
@@ -396,6 +405,14 @@ export function toPublicAccount(account: StoredAccount): PublicLinkedAccount {
     accountType: account.accountType,
     profileFetchError: account.profileFetchError,
     pageId: account.pageId,
+    linkedPageName: account.linkedPageName,
+    igUserId: account.igUserId,
+    igUsername: account.igUsername,
+    igDisplayName: account.igDisplayName,
+    igAvatarUrl: account.igAvatarUrl,
+    metaTasks: account.metaTasks,
+    metaPermissions: account.metaPermissions,
+    metaDiagnostic: account.metaDiagnostic,
     status: account.status,
     mode: account.mode,
     tokenExpiresAt: account.tokenExpiresAt,

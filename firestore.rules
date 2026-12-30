@@ -113,6 +113,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'userId', 'provider', 'handle', 'displayName', 'externalId', 'avatarUrl',
           'accountType', 'profileFetchError', 'pageId', 'encryptedPageAccessToken',
+          'linkedPageName', 'igUserId', 'igUsername', 'igDisplayName', 'igAvatarUrl',
+          'metaTasks', 'metaPermissions', 'metaDiagnostic',
           'status', 'mode', 'encryptedAccessToken', 'encryptedRefreshToken', 'tokenExpiresAt',
           'rateLimitRemaining', 'lastCheckedAt', 'createdAt', 'updatedAt'
         ])
@@ -129,6 +131,14 @@ service cloud.firestore {
         && isOptStr(data, 'profileFetchError', 500)
         && isOptStr(data, 'pageId', 160)
         && isOptStr(data, 'encryptedPageAccessToken', 8192)
+        && isOptStr(data, 'linkedPageName', 120)
+        && isOptStr(data, 'igUserId', 160)
+        && isOptStr(data, 'igUsername', 100)
+        && isOptStr(data, 'igDisplayName', 120)
+        && isOptStr(data, 'igAvatarUrl', 1024)
+        && (!('metaTasks' in data) || isStringList(data.metaTasks, 20))
+        && (!('metaPermissions' in data) || isStringList(data.metaPermissions, 40))
+        && (!('metaDiagnostic' in data) || (data.metaDiagnostic is map && data.metaDiagnostic.size() <= 20))
         && data.status in ['active', 'expiring_soon', 'expired', 'revoked']
         && data.mode in ['demo', 'oauth']
         && isStr(data.encryptedAccessToken, 1, 8192)
@@ -412,8 +422,10 @@ service cloud.firestore {
                 ])
                 || incoming().diff(existing()).affectedKeys().hasOnly([
                   'handle', 'displayName', 'externalId', 'avatarUrl', 'accountType',
-                  'profileFetchError', 'pageId', 'encryptedPageAccessToken', 'status',
-                  'mode', 'encryptedAccessToken', 'encryptedRefreshToken', 'tokenExpiresAt',
+                  'profileFetchError', 'pageId', 'encryptedPageAccessToken',
+                  'linkedPageName', 'igUserId', 'igUsername', 'igDisplayName', 'igAvatarUrl',
+                  'metaTasks', 'metaPermissions', 'metaDiagnostic',
+                  'status', 'mode', 'encryptedAccessToken', 'encryptedRefreshToken', 'tokenExpiresAt',
                   'rateLimitRemaining', 'lastCheckedAt', 'updatedAt'
                 ])
               )

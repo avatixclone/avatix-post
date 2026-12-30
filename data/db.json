@@ -64,9 +64,109 @@
       "isDemo": false
     }
   ],
-  "accounts": [],
-  "media": [],
-  "posts": [],
+  "accounts": [
+    {
+      "id": "acc_fb_avatix",
+      "userId": "u_admin_1",
+      "provider": "facebook",
+      "handle": "@avatix.oficial",
+      "displayName": "Avatix",
+      "externalId": "111000111",
+      "pageId": "111000111",
+      "linkedPageName": "Avatix",
+      "accountType": "page",
+      "status": "active",
+      "mode": "oauth",
+      "encryptedAccessToken": "Gb7WnCYYQKvsbWLZ:Jbp5d4MNaPH9iS5Hi9t6lQ==:5MfFDSrbm+OC+PnTInhxBMg=",
+      "encryptedRefreshToken": "UiRIPIRZTsowwH2F:DGfzNTeYO5OrJJ9utcYbBA==:wBu4KyxcVLcdJLXue3zFlZU=",
+      "encryptedPageAccessToken": "zm0yaa1ALUBSC0z7:VDs8cISg9BaRCiQ6TqABgw==:sNEg+B56Yi/5yI0qbHNkIOY=",
+      "tokenExpiresAt": "2026-12-31T14:42:55.228Z",
+      "rateLimitRemaining": 50,
+      "lastCheckedAt": "2026-12-30T14:42:55.228Z",
+      "createdAt": "2026-12-30T14:42:55.228Z"
+    },
+    {
+      "id": "acc_fb_leandro",
+      "userId": "u_admin_1",
+      "provider": "facebook",
+      "handle": "@leandroblaia.adv",
+      "displayName": "Leandro Blaia Advocacia TEA e PCD",
+      "externalId": "222000222",
+      "pageId": "222000222",
+      "linkedPageName": "Leandro Blaia Advocacia TEA e PCD",
+      "accountType": "page",
+      "status": "active",
+      "mode": "oauth",
+      "encryptedAccessToken": "7bXCuGhrNG68q7kK:yp+bIVM20g1kwwlOm6r84Q==:Of+VPZatg0HwFjDtcyEpnN0=",
+      "encryptedRefreshToken": "GEMGj7++Z2FPhRN8:ia+DM4vPb7zPeUAxfDyVWw==:+FA74z9WiJKEUSwmC7c8X8E=",
+      "encryptedPageAccessToken": "wkeSdM2Gx4si/C1F:3tnn6vKN/tu+zIkmqHwxJA==:stKKYn5itzwpsMzqJ5J7sX5O",
+      "tokenExpiresAt": "2026-12-31T14:42:55.228Z",
+      "rateLimitRemaining": 49,
+      "lastCheckedAt": "2026-12-30T14:42:55.244Z",
+      "createdAt": "2026-12-30T14:42:55.228Z",
+      "metaTasks": [
+        "CREATE_CONTENT",
+        "MANAGE"
+      ]
+    }
+  ],
+  "media": [
+    {
+      "id": "media_1",
+      "userId": "u_admin_1",
+      "filename": "advocacia.jpg",
+      "mimeType": "image/jpeg",
+      "mediaType": "image",
+      "originalSizeBytes": 15,
+      "thumbSizeBytes": 15,
+      "source": "upload",
+      "deleteFromDriveOnPublish": false,
+      "hasOriginalFile": false,
+      "thumbUrl": "data:image/jpeg;base64,AAAA",
+      "orderIndex": 0,
+      "createdAt": "2026-12-30T14:42:55.229Z",
+      "originalDeletedAt": "2026-12-30T14:42:55.244Z"
+    }
+  ],
+  "posts": [
+    {
+      "id": "post_leandro_due",
+      "userId": "u_admin_1",
+      "mediaId": "media_1",
+      "status": "published",
+      "scheduledAt": "2026-12-30T14:42:50.229Z",
+      "baseCaption": "Legenda padrão",
+      "networkCaptions": {
+        "acc_fb_leandro": "Post exclusivo Página Leandro Blaia Advocacia TEA e PCD",
+        "acc_fb_avatix": "NAO DEVE USAR ESTA LEGENDA"
+      },
+      "accountIds": [
+        "acc_fb_leandro"
+      ],
+      "aiGenerated": true,
+      "hashtags": [],
+      "retryCount": 0,
+      "maxRetries": 3,
+      "results": [
+        {
+          "accountId": "acc_fb_leandro",
+          "provider": "facebook",
+          "handle": "@leandroblaia.adv",
+          "displayName": "Leandro Blaia Advocacia TEA e PCD",
+          "accountType": "page",
+          "mode": "oauth",
+          "idempotencyKey": "post_leandro_due:acc_fb_leandro",
+          "attemptedAt": "2026-12-30T14:42:55.234Z",
+          "status": "published",
+          "externalPostId": "222000222_456",
+          "publicUrl": "https://www.facebook.com/222000222_456"
+        }
+      ],
+      "createdAt": "2026-12-30T14:42:55.229Z",
+      "updatedAt": "2026-12-30T14:42:55.244Z",
+      "publishedAt": "2026-12-30T14:42:55.244Z"
+    }
+  ],
   "hashtags": [
     {
       "id": "ht_69be1c80519934d2",
@@ -77,6 +177,13 @@
   ],
   "payments": [],
   "auditLogs": [
+    {
+      "id": "log_ff78e72c07c08c62",
+      "userId": "u_admin_1",
+      "action": "post_published",
+      "detail": "Post post_leandro_due publicado em todas as 1 conta(s) (API oficial). Mídia original removida.",
+      "createdAt": "2026-12-30T14:42:55.244Z"
+    },
     {
       "id": "log_33bcec8cf9e7aac4",
       "action": "lgpd_delete",
@@ -482,8 +589,26 @@
   "mcpKeys": [],
   "mcpLogs": [],
   "schedulerState": {
-    "lastProcessedCount": 0,
+    "lastProcessedCount": 1,
     "recentRuns": [
+      {
+        "ranAt": "2026-12-30T14:42:55.231Z",
+        "trigger": "interval",
+        "dueCount": 1,
+        "processedCount": 1,
+        "succeededCount": 1,
+        "partialCount": 0,
+        "failedCount": 0
+      },
+      {
+        "ranAt": "2026-12-30T14:32:38.017Z",
+        "trigger": "startup_recovery",
+        "dueCount": 0,
+        "processedCount": 0,
+        "succeededCount": 0,
+        "partialCount": 0,
+        "failedCount": 0
+      },
       {
         "ranAt": "2026-12-30T12:33:00.449Z",
         "trigger": "cron_endpoint",
@@ -521,8 +646,9 @@
         "failedCount": 0
       }
     ],
-    "nextRunAt": "2026-12-30T12:33:15.449Z",
-    "lastRunAt": "2026-12-30T12:33:00.449Z",
-    "lastTrigger": "cron_endpoint"
-  }
+    "nextRunAt": "2026-12-30T14:43:10.245Z",
+    "lastRunAt": "2026-12-30T14:42:55.231Z",
+    "lastTrigger": "interval"
+  },
+  "lastKnownAppUrl": "https://ais-dev-ufrvokcn4hxco767bk2nvh-617682738099.us-east1.run.app"
 }

@@ -288,7 +288,12 @@ export async function publishPostById(
         continue;
       }
 
-      const captionForNetwork = (post.networkCaptions?.[account.provider] || post.baseCaption || '').trim();
+      const captionForNetwork = (
+        post.networkCaptions?.[account.id] ||
+        post.networkCaptions?.[account.provider] ||
+        post.baseCaption ||
+        ''
+      ).trim();
 
       if (account.mode === 'oauth') {
         const outcome = await publishToOfficialNetwork({
