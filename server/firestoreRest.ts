@@ -97,7 +97,7 @@ function getEndpoints() {
   const dbId = cfg.firestoreDatabaseId || '(default)';
   const docPrefix = `projects/${cfg.projectId}/databases/${dbId}/documents`;
   const baseUrl = `https://firestore.googleapis.com/v1/${docPrefix}`;
-  const commitUrl = `https://firestore.googleapis.com/v1/projects/${cfg.projectId}/databases/${dbId}:commit`;
+  const commitUrl = `${baseUrl}:commit`;
   const storageBucket = cfg.storageBucket || `${cfg.projectId}.firebasestorage.app`;
   return { cfg, docPrefix, baseUrl, commitUrl, storageBucket };
 }
@@ -226,12 +226,13 @@ export async function fsUpdateDoc(
   delete payload.updatedAt;
 
   const fieldPaths = Object.keys(payload).filter((k) => payload[k] !== undefined);
+  if (fieldPaths.length === 0 && !includeUpdatedAt) return;
   const write: Record<string, unknown> = {
     update: {
       name: `${docPrefix}/${clean}`,
       fields: encodeFields(payload),
     },
-    updateMask: { fieldPaths },
+    ...(fieldPaths.length > 0 ? { updateMask: { fieldPaths } } : {}),
     currentDocument: { exists: true },
   };
   if (includeUpdatedAt) {
