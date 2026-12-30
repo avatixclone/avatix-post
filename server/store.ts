@@ -60,8 +60,13 @@ export interface StoredMedia {
   driveFileId?: string;
   deleteFromDriveOnPublish: boolean;
   encryptedFilePath?: string;
+  storageObjectPath?: string;
+  storageMode?: 'gcs' | 'firestore_chunks' | 'none';
+  chunkCount?: number;
+  hasOriginalFile?: boolean;
   originalDeletedAt?: string;
   thumbPath: string;
+  thumbDataUrl?: string;
   width?: number;
   height?: number;
   aspectRatioLabel?: string;
@@ -343,9 +348,14 @@ export function toPublicMcpKey(key: StoredMcpKey): PublicMcpKey {
 }
 
 export function toPublicMedia(media: StoredMedia): PublicMediaItem {
-  const hasOriginalFile = Boolean(
+  const hasLocalOriginal = Boolean(
     media.encryptedFilePath && fs.existsSync(safeResolveInside(MEDIA_DIR, media.encryptedFilePath)),
   );
+  const hasCloudOriginal = Boolean(
+    !media.originalDeletedAt &&
+      (media.hasOriginalFile || media.storageMode === 'gcs' || media.storageMode === 'firestore_chunks'),
+  );
+  const hasOriginalFile = hasLocalOriginal || hasCloudOriginal;
   return {
     id: media.id,
     filename: media.filename,
@@ -405,9 +415,14 @@ export function computeStorageSummary(userId: string, plan: Plan): StorageSummar
 
   for (const item of userMedia) {
     thumbnailsBytes += item.thumbSizeBytes;
-    const hasOriginal =
-      item.encryptedFilePath && fs.existsSync(safeResolveInside(MEDIA_DIR, item.encryptedFilePath));
-    if (hasOriginal) {
+    const hasLocalOriginal = Boolean(
+      item.encryptedFilePath && fs.existsSync(safeResolveInside(MEDIA_DIR, item.encryptedFilePath)),
+    );
+    const hasCloudOriginal = Boolean(
+      !item.originalDeletedAt &&
+        (item.hasOriginalFile || item.storageMode === 'gcs' || item.storageMode === 'firestore_chunks'),
+    );
+    if (hasLocalOriginal || hasCloudOriginal) {
       pendingOriginalsBytes += item.originalSizeBytes;
       pendingFilesCount += 1;
     } else if (item.originalDeletedAt) {

@@ -1,0 +1,765 @@
+{
+  "entities": {
+    "Plan": {
+      "title": "Plan",
+      "description": "Subscription plan definition available for Avatix Post.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "subtitle": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "priceMonthlyCents": {
+          "type": "number"
+        },
+        "maxAccounts": {
+          "type": "number"
+        },
+        "maxPostsPerMonth": {
+          "type": "number"
+        },
+        "maxStorageMb": {
+          "type": "number"
+        },
+        "features": {
+          "type": "array"
+        },
+        "isDemo": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "subtitle",
+        "priceMonthlyCents",
+        "maxAccounts",
+        "maxPostsPerMonth",
+        "maxStorageMb",
+        "features",
+        "isDemo"
+      ]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated Avatix Post customer profile and subscription status.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "admin"],
+          "maxLength": 16
+        },
+        "planId": {
+          "type": "string",
+          "enum": ["free", "pro", "agency"],
+          "maxLength": 32
+        },
+        "subscriptionStatus": {
+          "type": "string",
+          "enum": ["demo", "active", "past_due", "canceled"],
+          "maxLength": 24
+        },
+        "cancelAtPeriodEnd": {
+          "type": "boolean"
+        },
+        "accessUntil": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "lgpdConsentAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "email",
+        "role",
+        "planId",
+        "subscriptionStatus",
+        "lgpdConsentAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LinkedAccount": {
+      "title": "LinkedAccount",
+      "description": "Social network account linked via OAuth or demo mode with AES-256-GCM encrypted tokens.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["instagram", "facebook", "threads", "tiktok", "youtube", "linkedin", "google_drive"],
+          "maxLength": 24
+        },
+        "handle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "expiring_soon", "expired", "revoked"],
+          "maxLength": 24
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["demo", "oauth"],
+          "maxLength": 16
+        },
+        "encryptedAccessToken": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192
+        },
+        "encryptedRefreshToken": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192
+        },
+        "tokenExpiresAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "rateLimitRemaining": {
+          "type": "number"
+        },
+        "lastCheckedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "provider",
+        "handle",
+        "displayName",
+        "status",
+        "mode",
+        "encryptedAccessToken",
+        "encryptedRefreshToken",
+        "tokenExpiresAt",
+        "rateLimitRemaining",
+        "lastCheckedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MediaItem": {
+      "title": "MediaItem",
+      "description": "Uploaded or Google Drive imported media metadata, lightweight thumbnail, and Cloud Storage reference.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "filename": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "mediaType": {
+          "type": "string",
+          "enum": ["image", "video"],
+          "maxLength": 16
+        },
+        "originalSizeBytes": {
+          "type": "number"
+        },
+        "thumbSizeBytes": {
+          "type": "number"
+        },
+        "source": {
+          "type": "string",
+          "enum": ["upload", "google_drive"],
+          "maxLength": 24
+        },
+        "driveFileId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "deleteFromDriveOnPublish": {
+          "type": "boolean"
+        },
+        "storageObjectPath": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "storageMode": {
+          "type": "string",
+          "enum": ["gcs", "firestore_chunks", "none"],
+          "maxLength": 32
+        },
+        "chunkCount": {
+          "type": "number"
+        },
+        "hasOriginalFile": {
+          "type": "boolean"
+        },
+        "originalDeletedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "thumbDataUrl": {
+          "type": "string",
+          "maxLength": 200000
+        },
+        "width": {
+          "type": "number"
+        },
+        "height": {
+          "type": "number"
+        },
+        "aspectRatioLabel": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "isVertical916": {
+          "type": "boolean"
+        },
+        "durationSec": {
+          "type": "number"
+        },
+        "orderIndex": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "filename",
+        "mimeType",
+        "mediaType",
+        "originalSizeBytes",
+        "thumbSizeBytes",
+        "source",
+        "deleteFromDriveOnPublish",
+        "hasOriginalFile",
+        "thumbDataUrl",
+        "orderIndex",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MediaChunk": {
+      "title": "MediaChunk",
+      "description": "Encrypted binary chunk stored temporarily when Cloud Storage bucket is unavailable on Starter Tier.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mediaId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "index": {
+          "type": "number"
+        },
+        "dataB64": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 800000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "userId", "mediaId", "index", "dataB64", "createdAt"]
+    },
+    "ScheduledPost": {
+      "title": "ScheduledPost",
+      "description": "Scheduled or published social post with per-network captions and results.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mediaId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "scheduled", "paused", "publishing", "published", "failed"],
+          "maxLength": 24
+        },
+        "scheduledAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "baseCaption": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "networkCaptions": {
+          "type": "object"
+        },
+        "accountIds": {
+          "type": "array"
+        },
+        "aiGenerated": {
+          "type": "boolean"
+        },
+        "hashtags": {
+          "type": "array"
+        },
+        "retryCount": {
+          "type": "number"
+        },
+        "maxRetries": {
+          "type": "number"
+        },
+        "nextRetryAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "lastError": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "simulateError": {
+          "type": "boolean"
+        },
+        "publishedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "results": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "mediaId",
+        "status",
+        "scheduledAt",
+        "baseCaption",
+        "networkCaptions",
+        "accountIds",
+        "aiGenerated",
+        "hashtags",
+        "retryCount",
+        "maxRetries",
+        "results",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "HashtagGroup": {
+      "title": "HashtagGroup",
+      "description": "Reusable saved hashtag group belonging to a customer.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "tags": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "userId", "name", "tags", "createdAt"]
+    },
+    "PaymentRecord": {
+      "title": "PaymentRecord",
+      "description": "Asaas payment or sandbox checkout record for subscription upgrades.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "planId": {
+          "type": "string",
+          "enum": ["free", "pro", "agency"],
+          "maxLength": 32
+        },
+        "method": {
+          "type": "string",
+          "enum": ["PIX", "CREDIT_CARD"],
+          "maxLength": 24
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "CONFIRMED", "OVERDUE", "REFUNDED"],
+          "maxLength": 24
+        },
+        "amountCents": {
+          "type": "number"
+        },
+        "asaasPaymentId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "pixCopyPaste": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "invoiceUrl": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "environment": {
+          "type": "string",
+          "enum": ["sandbox", "production"],
+          "maxLength": 24
+        },
+        "paidAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "planId",
+        "method",
+        "status",
+        "amountCents",
+        "asaasPaymentId",
+        "environment",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "McpKeyRecord": {
+      "title": "McpKeyRecord",
+      "description": "SHA-256 hashed MCP assistant credential scoped to the user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "assistantName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "keyPrefix": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "keyHash": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 128
+        },
+        "scopes": {
+          "type": "array"
+        },
+        "requireConfirmPublish": {
+          "type": "boolean"
+        },
+        "requireConfirmBatchDelete": {
+          "type": "boolean"
+        },
+        "lastUsedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "revokedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "label",
+        "assistantName",
+        "keyPrefix",
+        "keyHash",
+        "scopes",
+        "requireConfirmPublish",
+        "requireConfirmBatchDelete",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "McpLogRecord": {
+      "title": "McpLogRecord",
+      "description": "Audit log entry recorded when an AI assistant invokes an MCP tool.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "keyId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "keyLabel": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "assistantName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "toolName": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "accountSummary": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "mediaSummary": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "status": {
+          "type": "string",
+          "enum": ["success", "blocked", "error"],
+          "maxLength": 16
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "keyId",
+        "keyLabel",
+        "assistantName",
+        "toolName",
+        "status",
+        "detail",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/plans/{planId}": {
+      "schema": { "$ref": "#/entities/Plan" },
+      "description": "Publicly readable subscription plan definitions."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private customer profile isolated by UID."
+    },
+    "/users/{userId}/accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/LinkedAccount" },
+      "description": "Encrypted social OAuth accounts owned by userId."
+    },
+    "/users/{userId}/media/{mediaId}": {
+      "schema": { "$ref": "#/entities/MediaItem" },
+      "description": "Media metadata and lightweight thumbnails owned by userId."
+    },
+    "/users/{userId}/media/{mediaId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/MediaChunk" },
+      "description": "Temporary encrypted binary media chunks purged after publish."
+    },
+    "/users/{userId}/posts/{postId}": {
+      "schema": { "$ref": "#/entities/ScheduledPost" },
+      "description": "Scheduled, paused, failed, and published posts owned by userId."
+    },
+    "/users/{userId}/hashtags/{hashtagId}": {
+      "schema": { "$ref": "#/entities/HashtagGroup" },
+      "description": "Saved hashtag presets owned by userId."
+    },
+    "/users/{userId}/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/PaymentRecord" },
+      "description": "Billing records owned by userId."
+    },
+    "/users/{userId}/mcpKeys/{keyId}": {
+      "schema": { "$ref": "#/entities/McpKeyRecord" },
+      "description": "Hashed MCP keys owned by userId."
+    },
+    "/users/{userId}/mcpLogs/{logId}": {
+      "schema": { "$ref": "#/entities/McpLogRecord" },
+      "description": "Audit logs of MCP tool executions owned by userId."
+    }
+  }
+}

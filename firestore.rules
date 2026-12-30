@@ -1,0 +1,602 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Global Hardened Primitives ----
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'comercial@avatix.com.br'
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptStr(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptBool(data, key) {
+      return !(key in data) || (data[key] is bool);
+    }
+
+    function isOptNum(data, key) {
+      return !(key in data) || (data[key] is number);
+    }
+
+    function isStringList(val, maxItems) {
+      return val is list && val.size() <= maxItems && (val.size() == 0 || val[0] is string);
+    }
+
+    // ---- Entity Validation Blueprints ----
+    function isValidPlan(data) {
+      return data.keys().hasAll([
+          'id', 'name', 'subtitle', 'priceMonthlyCents', 'maxAccounts',
+          'maxPostsPerMonth', 'maxStorageMb', 'features', 'isDemo'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'subtitle', 'priceMonthlyCents', 'maxAccounts',
+          'maxPostsPerMonth', 'maxStorageMb', 'features', 'isDemo'
+        ])
+        && isValidId(data.id)
+        && data.id.size() <= 32
+        && isStr(data.name, 1, 80)
+        && isStr(data.subtitle, 0, 160)
+        && data.priceMonthlyCents is number
+        && data.maxAccounts is number
+        && data.maxPostsPerMonth is number
+        && data.maxStorageMb is number
+        && isStringList(data.features, 20)
+        && data.isDemo is bool;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'id', 'name', 'email', 'role', 'planId', 'subscriptionStatus',
+          'lgpdConsentAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'email', 'role', 'planId', 'subscriptionStatus',
+          'cancelAtPeriodEnd', 'accessUntil', 'lgpdConsentAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == userId
+        && isStr(data.name, 1, 120)
+        && isStr(data.email, 3, 160)
+        && data.role in ['user', 'admin']
+        && data.planId in ['free', 'pro', 'agency']
+        && data.subscriptionStatus in ['demo', 'active', 'past_due', 'canceled']
+        && isOptBool(data, 'cancelAtPeriodEnd')
+        && isOptStr(data, 'accessUntil', 64)
+        && isStr(data.lgpdConsentAt, 1, 64)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLinkedAccount(data, userId, accountId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'provider', 'handle', 'displayName', 'status', 'mode',
+          'encryptedAccessToken', 'encryptedRefreshToken', 'tokenExpiresAt',
+          'rateLimitRemaining', 'lastCheckedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'userId', 'provider', 'handle', 'displayName', 'status', 'mode',
+          'encryptedAccessToken', 'encryptedRefreshToken', 'tokenExpiresAt',
+          'rateLimitRemaining', 'lastCheckedAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == accountId
+        && isValidId(data.userId)
+        && data.userId == userId
+        && data.provider in ['instagram', 'facebook', 'threads', 'tiktok', 'youtube', 'linkedin', 'google_drive']
+        && isStr(data.handle, 1, 100)
+        && isStr(data.displayName, 1, 120)
+        && data.status in ['active', 'expiring_soon', 'expired', 'revoked']
+        && data.mode in ['demo', 'oauth']
+        && isStr(data.encryptedAccessToken, 1, 8192)
+        && isStr(data.encryptedRefreshToken, 1, 8192)
+        && isStr(data.tokenExpiresAt, 1, 64)
+        && data.rateLimitRemaining is number
+        && isStr(data.lastCheckedAt, 1, 64)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMediaItem(data, userId, mediaId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'filename', 'mimeType', 'mediaType', 'originalSizeBytes',
+          'thumbSizeBytes', 'source', 'deleteFromDriveOnPublish', 'hasOriginalFile',
+          'thumbDataUrl', 'orderIndex', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'userId', 'filename', 'mimeType', 'mediaType', 'originalSizeBytes',
+          'thumbSizeBytes', 'source', 'driveFileId', 'deleteFromDriveOnPublish',
+          'storageObjectPath', 'storageMode', 'chunkCount', 'hasOriginalFile',
+          'originalDeletedAt', 'thumbDataUrl', 'width', 'height', 'aspectRatioLabel',
+          'isVertical916', 'durationSec', 'orderIndex', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == mediaId
+        && isValidId(data.userId)
+        && data.userId == userId
+        && isStr(data.filename, 1, 180)
+        && isStr(data.mimeType, 1, 80)
+        && data.mediaType in ['image', 'video']
+        && data.originalSizeBytes is number
+        && data.thumbSizeBytes is number
+        && data.source in ['upload', 'google_drive']
+        && isOptStr(data, 'driveFileId', 128)
+        && data.deleteFromDriveOnPublish is bool
+        && isOptStr(data, 'storageObjectPath', 256)
+        && (!('storageMode' in data) || data.storageMode in ['gcs', 'firestore_chunks', 'none'])
+        && isOptNum(data, 'chunkCount')
+        && data.hasOriginalFile is bool
+        && isOptStr(data, 'originalDeletedAt', 64)
+        && isStr(data.thumbDataUrl, 0, 200000)
+        && isOptNum(data, 'width')
+        && isOptNum(data, 'height')
+        && isOptStr(data, 'aspectRatioLabel', 64)
+        && isOptBool(data, 'isVertical916')
+        && isOptNum(data, 'durationSec')
+        && data.orderIndex is number
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMediaChunk(data, userId, mediaId, chunkId) {
+      return data.keys().hasAll(['id', 'userId', 'mediaId', 'index', 'dataB64', 'createdAt'])
+        && data.keys().hasOnly(['id', 'userId', 'mediaId', 'index', 'dataB64', 'createdAt'])
+        && isValidId(data.id)
+        && data.id == chunkId
+        && isValidId(data.userId)
+        && data.userId == userId
+        && isValidId(data.mediaId)
+        && data.mediaId == mediaId
+        && data.index is number
+        && isStr(data.dataB64, 1, 800000)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidScheduledPost(data, userId, postId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'mediaId', 'status', 'scheduledAt', 'baseCaption',
+          'networkCaptions', 'accountIds', 'aiGenerated', 'hashtags',
+          'retryCount', 'maxRetries', 'results', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'userId', 'mediaId', 'status', 'scheduledAt', 'baseCaption',
+          'networkCaptions', 'accountIds', 'aiGenerated', 'hashtags',
+          'retryCount', 'maxRetries', 'nextRetryAt', 'lastError', 'simulateError',
+          'publishedAt', 'results', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == postId
+        && isValidId(data.userId)
+        && data.userId == userId
+        && isValidId(data.mediaId)
+        && data.status in ['draft', 'scheduled', 'paused', 'publishing', 'published', 'failed']
+        && isStr(data.scheduledAt, 1, 64)
+        && isStr(data.baseCaption, 0, 4000)
+        && data.networkCaptions is map
+        && data.networkCaptions.size() <= 10
+        && isStringList(data.accountIds, 25)
+        && data.aiGenerated is bool
+        && isStringList(data.hashtags, 50)
+        && data.retryCount is number
+        && data.maxRetries is number
+        && isOptStr(data, 'nextRetryAt', 64)
+        && isOptStr(data, 'lastError', 500)
+        && isOptBool(data, 'simulateError')
+        && isOptStr(data, 'publishedAt', 64)
+        && data.results is list
+        && data.results.size() <= 25
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHashtagGroup(data, userId, hashtagId) {
+      return data.keys().hasAll(['id', 'userId', 'name', 'tags', 'createdAt'])
+        && data.keys().hasOnly(['id', 'userId', 'name', 'tags', 'createdAt'])
+        && isValidId(data.id)
+        && data.id == hashtagId
+        && isValidId(data.userId)
+        && data.userId == userId
+        && isStr(data.name, 1, 80)
+        && isStr(data.tags, 1, 1000)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPaymentRecord(data, userId, paymentId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'planId', 'method', 'status', 'amountCents',
+          'asaasPaymentId', 'environment', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'userId', 'planId', 'method', 'status', 'amountCents',
+          'asaasPaymentId', 'pixCopyPaste', 'invoiceUrl', 'environment',
+          'paidAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == paymentId
+        && isValidId(data.userId)
+        && data.userId == userId
+        && data.planId in ['free', 'pro', 'agency']
+        && data.method in ['PIX', 'CREDIT_CARD']
+        && data.status in ['PENDING', 'CONFIRMED', 'OVERDUE', 'REFUNDED']
+        && data.amountCents is number
+        && isStr(data.asaasPaymentId, 1, 128)
+        && isOptStr(data, 'pixCopyPaste', 2048)
+        && isOptStr(data, 'invoiceUrl', 512)
+        && data.environment in ['sandbox', 'production']
+        && isOptStr(data, 'paidAt', 64)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMcpKeyRecord(data, userId, keyId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'label', 'assistantName', 'keyPrefix', 'keyHash',
+          'scopes', 'requireConfirmPublish', 'requireConfirmBatchDelete',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'userId', 'label', 'assistantName', 'keyPrefix', 'keyHash',
+          'scopes', 'requireConfirmPublish', 'requireConfirmBatchDelete',
+          'lastUsedAt', 'revokedAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == keyId
+        && isValidId(data.userId)
+        && data.userId == userId
+        && isStr(data.label, 1, 80)
+        && isStr(data.assistantName, 1, 80)
+        && isStr(data.keyPrefix, 1, 32)
+        && isStr(data.keyHash, 32, 128)
+        && isStringList(data.scopes, 5)
+        && data.requireConfirmPublish is bool
+        && data.requireConfirmBatchDelete is bool
+        && isOptStr(data, 'lastUsedAt', 64)
+        && isOptStr(data, 'revokedAt', 64)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMcpLogRecord(data, userId, logId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'keyId', 'keyLabel', 'assistantName', 'toolName',
+          'status', 'detail', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'userId', 'keyId', 'keyLabel', 'assistantName', 'toolName',
+          'accountSummary', 'mediaSummary', 'status', 'detail', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && data.id == logId
+        && isValidId(data.userId)
+        && data.userId == userId
+        && isStr(data.keyId, 1, 128)
+        && isStr(data.keyLabel, 1, 80)
+        && isStr(data.assistantName, 1, 80)
+        && isStr(data.toolName, 1, 64)
+        && isOptStr(data, 'accountSummary', 240)
+        && isOptStr(data, 'mediaSummary', 240)
+        && data.status in ['success', 'blocked', 'error']
+        && isStr(data.detail, 1, 500)
+        && data.createdAt is timestamp;
+    }
+
+    // ---- Connectivity Check Document ----
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // ---- Public Plans Catalog ----
+    match /plans/{planId} {
+      allow get: if isValidId(planId);
+      allow list: if true;
+      allow create, update: if isAdmin() && isValidId(planId) && isValidPlan(incoming());
+      allow delete: if isAdmin() && isValidId(planId);
+    }
+
+    // ---- Admin Registry ----
+    match /admins/{adminId} {
+      allow get: if isAdmin() && isValidId(adminId);
+      allow list, create, update, delete: if false;
+    }
+
+    // ---- User Profiles & Isolated Subcollections ----
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() || (isVerified() && resource.data.id == request.auth.uid);
+
+      allow create: if isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && incoming().role == 'user'
+            && incoming().planId == 'free'
+            && incoming().subscriptionStatus == 'demo'
+            && incoming().email == request.auth.token.email
+          )
+        );
+
+      allow update: if isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().id == existing().id
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && incoming().role == existing().role
+            && (
+              (incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']))
+              || (incoming().diff(existing()).affectedKeys().hasOnly(['planId', 'subscriptionStatus', 'cancelAtPeriodEnd', 'accessUntil', 'updatedAt']))
+            )
+          )
+        );
+
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+
+      // Encrypted Social OAuth Accounts
+      match /accounts/{accountId} {
+        allow get: if isValidId(userId) && isValidId(accountId) && (isOwner(userId) || isAdmin());
+        allow list: if (isOwner(userId) && resource.data.userId == request.auth.uid) || isAdmin();
+
+        allow create: if isValidId(userId) && isValidId(accountId)
+          && isValidLinkedAccount(incoming(), userId, accountId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isValidId(userId) && isValidId(accountId)
+          && isValidLinkedAccount(incoming(), userId, accountId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().provider == existing().provider
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin()
+            || (
+              isOwner(userId)
+              && (
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'encryptedAccessToken', 'encryptedRefreshToken',
+                  'tokenExpiresAt', 'rateLimitRemaining', 'lastCheckedAt', 'updatedAt'
+                ])
+                || incoming().diff(existing()).affectedKeys().hasOnly([
+                  'handle', 'displayName', 'status', 'mode', 'encryptedAccessToken',
+                  'encryptedRefreshToken', 'tokenExpiresAt', 'rateLimitRemaining',
+                  'lastCheckedAt', 'updatedAt'
+                ])
+              )
+            )
+          );
+
+        allow delete: if isValidId(userId) && isValidId(accountId) && (isOwner(userId) || isAdmin());
+      }
+
+      // Media Metadata & Thumbnails
+      match /media/{mediaId} {
+        allow get: if isValidId(userId) && isValidId(mediaId) && (isOwner(userId) || isAdmin());
+        allow list: if (isOwner(userId) && resource.data.userId == request.auth.uid) || isAdmin();
+
+        allow create: if isValidId(userId) && isValidId(mediaId)
+          && isValidMediaItem(incoming(), userId, mediaId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isValidId(userId) && isValidId(mediaId)
+          && isValidMediaItem(incoming(), userId, mediaId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin()
+            || (
+              isOwner(userId)
+              && (
+                incoming().diff(existing()).affectedKeys().hasOnly(['orderIndex', 'updatedAt'])
+                || incoming().diff(existing()).affectedKeys().hasOnly([
+                  'hasOriginalFile', 'originalDeletedAt', 'storageMode', 'storageObjectPath', 'chunkCount', 'updatedAt'
+                ])
+              )
+            )
+          );
+
+        allow delete: if isValidId(userId) && isValidId(mediaId) && (isOwner(userId) || isAdmin());
+
+        // Encrypted Media Binary Chunks (purged after publish)
+        match /chunks/{chunkId} {
+          allow get: if isValidId(userId) && isValidId(mediaId) && isValidId(chunkId) && (isOwner(userId) || isAdmin());
+          allow list: if (isOwner(userId) && resource.data.userId == request.auth.uid) || isAdmin();
+
+          allow create: if isValidId(userId) && isValidId(mediaId) && isValidId(chunkId)
+            && isValidMediaChunk(incoming(), userId, mediaId, chunkId)
+            && incoming().createdAt == request.time
+            && (isOwner(userId) || isAdmin())
+            && exists(/databases/$(database)/documents/users/$(userId)/media/$(mediaId));
+
+          allow update: if false;
+          allow delete: if isValidId(userId) && isValidId(mediaId) && isValidId(chunkId) && (isOwner(userId) || isAdmin());
+        }
+      }
+
+      // Scheduled & Published Posts
+      match /posts/{postId} {
+        allow get: if isValidId(userId) && isValidId(postId) && (isOwner(userId) || isAdmin());
+        allow list: if (isOwner(userId) && resource.data.userId == request.auth.uid) || isAdmin();
+
+        allow create: if isValidId(userId) && isValidId(postId)
+          && isValidScheduledPost(incoming(), userId, postId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isValidId(userId) && isValidId(postId)
+          && isValidScheduledPost(incoming(), userId, postId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin()
+            || (
+              isOwner(userId)
+              && existing().status != 'published'
+              && (
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'scheduledAt', 'baseCaption', 'networkCaptions',
+                  'accountIds', 'hashtags', 'retryCount', 'nextRetryAt',
+                  'lastError', 'publishedAt', 'results', 'updatedAt'
+                ])
+                || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+              )
+            )
+          );
+
+        allow delete: if isValidId(userId) && isValidId(postId) && (isOwner(userId) || isAdmin());
+      }
+
+      // Saved Hashtags
+      match /hashtags/{hashtagId} {
+        allow get: if isValidId(userId) && isValidId(hashtagId) && (isOwner(userId) || isAdmin());
+        allow list: if (isOwner(userId) && resource.data.userId == request.auth.uid) || isAdmin();
+
+        allow create: if isValidId(userId) && isValidId(hashtagId)
+          && isValidHashtagGroup(incoming(), userId, hashtagId)
+          && incoming().createdAt == request.time
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(hashtagId) && (isOwner(userId) || isAdmin());
+      }
+
+      // Payments
+      match /payments/{paymentId} {
+        allow get: if isValidId(userId) && isValidId(paymentId) && (isOwner(userId) || isAdmin());
+        allow list: if (isOwner(userId) && resource.data.userId == request.auth.uid) || isAdmin();
+
+        allow create: if isValidId(userId) && isValidId(paymentId)
+          && isValidPaymentRecord(incoming(), userId, paymentId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isValidId(userId) && isValidId(paymentId)
+          && isValidPaymentRecord(incoming(), userId, paymentId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin()
+            || (
+              isOwner(userId)
+              && !(existing().status in ['CONFIRMED', 'REFUNDED'])
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paidAt', 'updatedAt'])
+            )
+          );
+
+        allow delete: if isValidId(userId) && isValidId(paymentId) && (isOwner(userId) || isAdmin());
+      }
+
+      // MCP Keys (Hashed)
+      match /mcpKeys/{keyId} {
+        allow get: if isValidId(userId) && isValidId(keyId) && (isOwner(userId) || isAdmin());
+        allow list: if (isOwner(userId) && resource.data.userId == request.auth.uid) || isAdmin();
+
+        allow create: if isValidId(userId) && isValidId(keyId)
+          && isValidMcpKeyRecord(incoming(), userId, keyId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isValidId(userId) && isValidId(keyId)
+          && isValidMcpKeyRecord(incoming(), userId, keyId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().keyHash == existing().keyHash
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin()
+            || (
+              isOwner(userId)
+              && !('revokedAt' in existing())
+              && (
+                incoming().diff(existing()).affectedKeys().hasOnly(['lastUsedAt', 'revokedAt', 'updatedAt'])
+                || incoming().diff(existing()).affectedKeys().hasOnly([
+                  'scopes', 'requireConfirmPublish', 'requireConfirmBatchDelete', 'updatedAt'
+                ])
+              )
+            )
+          );
+
+        allow delete: if isValidId(userId) && isValidId(keyId) && (isOwner(userId) || isAdmin());
+      }
+
+      // MCP Audit Logs
+      match /mcpLogs/{logId} {
+        allow get: if isValidId(userId) && isValidId(logId) && (isOwner(userId) || isAdmin());
+        allow list: if (isOwner(userId) && resource.data.userId == request.auth.uid) || isAdmin();
+
+        allow create: if isValidId(userId) && isValidId(logId)
+          && isValidMcpLogRecord(incoming(), userId, logId)
+          && incoming().createdAt == request.time
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(logId) && (isOwner(userId) || isAdmin());
+      }
+    }
+  }
+}

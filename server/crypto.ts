@@ -1,14 +1,44 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+function derivePersistentFallbackSeed(): string {
+  let firebaseSeed = '';
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
+        projectId?: string;
+        firestoreDatabaseId?: string;
+        apiKey?: string;
+      };
+      firebaseSeed = `${cfg.projectId || ''}:${cfg.firestoreDatabaseId || ''}:${cfg.apiKey || ''}`;
+    }
+  } catch {
+    // ignore
+  }
+  const secretSeed = [
+    process.env.GOOGLE_CLIENT_SECRET?.trim() || '',
+    process.env.META_APP_SECRET?.trim() || '',
+    process.env.THREADS_APP_SECRET?.trim() || '',
+    process.env.TIKTOK_CLIENT_SECRET?.trim() || '',
+  ]
+    .filter(Boolean)
+    .join('|');
+  return `${firebaseSeed}::${secretSeed}::avatix-post-persistent-v1`;
+}
+
+const fallbackSeed = derivePersistentFallbackSeed();
 
 const rawSessionSecret = process.env.SESSION_SECRET?.trim();
 const SESSION_KEY = rawSessionSecret
   ? crypto.createHash('sha256').update(rawSessionSecret).digest()
-  : crypto.randomBytes(32);
+  : crypto.createHash('sha256').update(`session:${fallbackSeed}`).digest();
 
 const rawEncryptionSecret = process.env.TOKEN_ENCRYPTION_KEY?.trim();
 const ENCRYPTION_KEY = rawEncryptionSecret
   ? crypto.createHash('sha256').update(rawEncryptionSecret).digest()
-  : crypto.randomBytes(32);
+  : crypto.createHash('sha256').update(`token:${fallbackSeed}`).digest();
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');

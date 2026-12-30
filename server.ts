@@ -60,11 +60,30 @@ import {
   toPublicPost,
   toPublicUser,
   type StoredAccount,
+  type StoredHashtag,
   type StoredMcpKey,
   type StoredMedia,
   type StoredPost,
   type StoredUser,
 } from './server/store.ts';
+import { verifyFirebaseIdToken, type VerifiedFirebaseUser } from './server/firebaseAuth.ts';
+import {
+  cleanupMediaOriginalInFirestore,
+  deleteAccountFromFirestore,
+  deleteAllUserDataFromFirestore,
+  deleteHashtagFromFirestore,
+  deleteMediaFromFirestore,
+  deletePostFromFirestore,
+  ensureAndHydrateUserFromFirestore,
+  persistAccountToFirestore,
+  persistHashtagToFirestore,
+  persistMcpKeyToFirestore,
+  persistMediaToFirestore,
+  persistPaymentToFirestore,
+  persistPostToFirestore,
+  syncUserProfileToFirestore,
+  updateMediaOrderInFirestore,
+} from './server/firestoreSync.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const SESSION_COOKIE = 'avatix_session';
@@ -86,6 +105,8 @@ const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'comercial@avatix.com.br').trim(
 interface AuthedRequest extends Request {
   user?: StoredUser;
   authSource?: 'bearer' | 'cookie';
+  firebaseIdToken?: string;
+  firebaseUser?: VerifiedFirebaseUser;
 }
 
 function parseCookies(header?: string): Record<string, string> {
@@ -128,15 +149,57 @@ function isSameOrigin(req: Request): boolean {
   }
 }
 
-function extractUser(req: AuthedRequest): { user: StoredUser | null; source?: 'bearer' | 'cookie' } {
+async function extractUserAsync(
+  req: AuthedRequest,
+  forceFirestoreRefresh = false,
+): Promise<{
+  user: StoredUser | null;
+  source?: 'bearer' | 'cookie';
+  firebaseIdToken?: string;
+  firebaseUser?: VerifiedFirebaseUser;
+}> {
   const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
-    const claims = verifySessionToken(token);
-    if (!claims) return { user: null };
-    const found = getDb().users.find((u) => u.id === claims.uid) ?? null;
-    return { user: found, source: 'bearer' };
+  const explicitFirebaseHeader = String(req.headers['x-firebase-id-token'] || '').trim();
+  const bearerToken =
+    authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+  if (bearerToken) {
+    const claims = verifySessionToken(bearerToken);
+    if (claims) {
+      const found = getDb().users.find((u) => u.id === claims.uid) ?? null;
+      return { user: found, source: 'bearer' };
+    }
+    const fbUser = await verifyFirebaseIdToken(bearerToken);
+    if (fbUser) {
+      let found = getDb().users.find((u) => u.id === fbUser.uid) ?? null;
+      if (!found || forceFirestoreRefresh) {
+        found = await ensureAndHydrateUserFromFirestore(bearerToken, fbUser);
+      }
+      return {
+        user: found,
+        source: 'bearer',
+        firebaseIdToken: bearerToken,
+        firebaseUser: fbUser,
+      };
+    }
   }
+
+  if (explicitFirebaseHeader) {
+    const fbUser = await verifyFirebaseIdToken(explicitFirebaseHeader);
+    if (fbUser) {
+      let found = getDb().users.find((u) => u.id === fbUser.uid) ?? null;
+      if (!found || forceFirestoreRefresh) {
+        found = await ensureAndHydrateUserFromFirestore(explicitFirebaseHeader, fbUser);
+      }
+      return {
+        user: found,
+        source: 'bearer',
+        firebaseIdToken: explicitFirebaseHeader,
+        firebaseUser: fbUser,
+      };
+    }
+  }
+
   const cookies = parseCookies(req.headers.cookie);
   const cookieToken = cookies[SESSION_COOKIE];
   if (cookieToken) {
@@ -149,22 +212,35 @@ function extractUser(req: AuthedRequest): { user: StoredUser | null; source?: 'b
 }
 
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const { user, source } = extractUser(req);
-  if (!user) {
-    res.status(401).json({ error: 'Sessão expirada ou não autenticada.' });
-    return;
-  }
-  if (
-    source === 'cookie' &&
-    ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
-    !isSameOrigin(req)
-  ) {
-    res.status(403).json({ error: 'Origem da requisição não autorizada.' });
-    return;
-  }
-  req.user = user;
-  req.authSource = source;
-  next();
+  const forceRefresh = req.path === '/api/dashboard' && req.method === 'GET';
+  void extractUserAsync(req, forceRefresh)
+    .then(({ user, source, firebaseIdToken, firebaseUser }) => {
+      if (!user) {
+        res.status(401).json({ error: 'Sessão expirada ou não autenticada.' });
+        return;
+      }
+      if (
+        source === 'cookie' &&
+        ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
+        !isSameOrigin(req)
+      ) {
+        res.status(403).json({ error: 'Origem da requisição não autorizada.' });
+        return;
+      }
+      req.user = user;
+      req.authSource = source;
+      req.firebaseIdToken = firebaseIdToken;
+      req.firebaseUser = firebaseUser;
+      if (firebaseIdToken && firebaseUser) {
+        // Maintain HttpOnly session cookie so <img> thumbnail requests work seamlessly too
+        setSessionCookie(res, signSessionToken({ uid: user.id, role: user.role }));
+      }
+      next();
+    })
+    .catch((err) => {
+      console.error('[Auth/Firestore Sync]', err);
+      res.status(401).json({ error: 'Falha ao validar sessão com o Firestore.' });
+    });
 }
 
 function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
@@ -616,7 +692,12 @@ async function bootstrapServer() {
       res.status(400).json({ error: 'Provedor OAuth inválido.' });
       return;
     }
-    const result = buildAuthorizationUrl({ provider, userId: req.user!.id, req });
+    const result = buildAuthorizationUrl({
+      provider,
+      userId: req.user!.id,
+      firebaseIdToken: req.firebaseIdToken,
+      req,
+    });
     if (!result.configured) {
       res.json({ mode: 'demo', configured: false, redirectUri: result.redirectUri, reason: result.reason });
       return;
@@ -700,6 +781,7 @@ async function bootstrapServer() {
         createdAt: now.toISOString(),
       };
       db.accounts.push(account);
+      await persistAccountToFirestore(entry.firebaseIdToken, account, true);
       addAuditLog('account_oauth', `Conta ${PROVIDER_META[entry.provider].shortName} conectada via OAuth oficial.`, entry.userId);
       saveDb();
       renderHtml('OAUTH_AUTH_SUCCESS', 'Conta conectada com sucesso. Esta janela será fechada.');
@@ -714,7 +796,7 @@ async function bootstrapServer() {
   app.get('/api/auth/tiktok/callback', (req, res) => { void handleOAuthCallback(req, res); });
   app.get('/api/auth/tiktok/callback/', (req, res) => { void handleOAuthCallback(req, res); });
 
-  app.post('/api/accounts/connect', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/accounts/connect', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
     const plan = getUserPlan(user);
@@ -764,6 +846,15 @@ async function bootstrapServer() {
       createdAt: now.toISOString(),
     };
 
+    try {
+      await persistAccountToFirestore(req.firebaseIdToken, account, true);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao gravar conta no Firestore.',
+      });
+      return;
+    }
+
     db.accounts.push(account);
     addAuditLog(
       'account_linked',
@@ -772,10 +863,10 @@ async function bootstrapServer() {
     );
     saveDb();
 
-    res.status(201).json({ account: toPublicAccount(account), dashboard: buildDashboardSnapshot(user) });
+    res.status(201).json({ account: toPublicAccount(account), dashboard: buildDashboardSnapshot(user, req) });
   });
 
-  app.post('/api/accounts/:id/refresh', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/accounts/:id/refresh', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
     const account = db.accounts.find((a) => a.id === req.params.id && a.userId === user.id);
@@ -787,12 +878,13 @@ async function bootstrapServer() {
     account.tokenExpiresAt = new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString();
     account.status = 'active';
     account.lastCheckedAt = new Date().toISOString();
+    await persistAccountToFirestore(req.firebaseIdToken, account, false);
     addAuditLog('account_refreshed', `Token renovado automaticamente para ${PROVIDER_META[account.provider].shortName}.`, user.id);
     saveDb();
-    res.json({ account: toPublicAccount(account), dashboard: buildDashboardSnapshot(user) });
+    res.json({ account: toPublicAccount(account), dashboard: buildDashboardSnapshot(user, req) });
   });
 
-  app.post('/api/accounts/:id/simulate-expiry', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/accounts/:id/simulate-expiry', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
     const account = db.accounts.find((a) => a.id === req.params.id && a.userId === user.id);
@@ -805,11 +897,12 @@ async function bootstrapServer() {
       ? new Date(Date.now() - 3600_000).toISOString()
       : new Date(Date.now() + 48 * 3600_000).toISOString();
     account.lastCheckedAt = new Date().toISOString();
+    await persistAccountToFirestore(req.firebaseIdToken, account, false);
     saveDb();
-    res.json({ account: toPublicAccount(account), dashboard: buildDashboardSnapshot(user) });
+    res.json({ account: toPublicAccount(account), dashboard: buildDashboardSnapshot(user, req) });
   });
 
-  app.delete('/api/accounts/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/accounts/:id', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
     const idx = db.accounts.findIndex((a) => a.id === req.params.id && a.userId === user.id);
@@ -818,10 +911,15 @@ async function bootstrapServer() {
       return;
     }
     const [removed] = db.accounts.splice(idx, 1);
+    await deleteAccountFromFirestore(req.firebaseIdToken, user.id, removed.id);
     // Remove accountId from scheduled posts so nothing breaks silently
     for (const post of db.posts) {
-      if (post.userId === user.id) {
+      if (post.userId === user.id && post.accountIds.includes(removed.id)) {
         post.accountIds = post.accountIds.filter((id) => id !== removed.id);
+        post.updatedAt = new Date().toISOString();
+        if (post.status !== 'published') {
+          await persistPostToFirestore(req.firebaseIdToken, post, false);
+        }
       }
     }
     addAuditLog(
@@ -830,7 +928,7 @@ async function bootstrapServer() {
       user.id,
     );
     saveDb();
-    res.json({ ok: true, dashboard: buildDashboardSnapshot(user) });
+    res.json({ ok: true, dashboard: buildDashboardSnapshot(user, req) });
   });
 
   // ---- Media Upload (Isolated, Encrypted per Client) ----
@@ -840,120 +938,137 @@ async function bootstrapServer() {
         res.status(400).json({ error: err.message || 'Falha ao receber arquivos.' });
         return;
       }
-      const user = req.user!;
-      const db = getDb();
-      const plan = getUserPlan(user);
-      const files = (req.files as Express.Multer.File[]) || [];
-      if (files.length === 0) {
-        res.status(400).json({ error: 'Nenhum arquivo enviado.' });
-        return;
-      }
-
-      const rawThumbs = req.body?.thumbnails;
-      let thumbsArray: string[] = [];
-      if (typeof rawThumbs === 'string') {
-        try {
-          const parsed = JSON.parse(rawThumbs);
-          if (Array.isArray(parsed)) thumbsArray = parsed;
-        } catch {
-          thumbsArray = [];
+      void (async () => {
+        const user = req.user!;
+        const db = getDb();
+        const plan = getUserPlan(user);
+        const files = (req.files as Express.Multer.File[]) || [];
+        if (files.length === 0) {
+          res.status(400).json({ error: 'Nenhum arquivo enviado.' });
+          return;
         }
-      }
 
-      const rawMetas = req.body?.metas;
-      let metasArray: Array<{ width?: number; height?: number; durationSec?: number; aspectRatioLabel?: string; isVertical916?: boolean }> = [];
-      if (typeof rawMetas === 'string') {
-        try {
-          const parsed = JSON.parse(rawMetas);
-          if (Array.isArray(parsed)) metasArray = parsed;
-        } catch {
-          metasArray = [];
+        const rawThumbs = req.body?.thumbnails;
+        let thumbsArray: string[] = [];
+        if (typeof rawThumbs === 'string') {
+          try {
+            const parsed = JSON.parse(rawThumbs);
+            if (Array.isArray(parsed)) thumbsArray = parsed;
+          } catch {
+            thumbsArray = [];
+          }
         }
-      }
 
-      const currentStorage = computeStorageSummary(user.id, plan);
-      const incomingBytes = files.reduce((sum, f) => sum + f.size, 0);
-      if (currentStorage.usedBytes + incomingBytes > currentStorage.limitBytes) {
-        res.status(403).json({
-          error: `Espaço insuficiente no plano ${plan.name}. Libere espaço aguardando publicações automáticas ou faça upgrade.`,
+        const rawMetas = req.body?.metas;
+        let metasArray: Array<{ width?: number; height?: number; durationSec?: number; aspectRatioLabel?: string; isVertical916?: boolean }> = [];
+        if (typeof rawMetas === 'string') {
+          try {
+            const parsed = JSON.parse(rawMetas);
+            if (Array.isArray(parsed)) metasArray = parsed;
+          } catch {
+            metasArray = [];
+          }
+        }
+
+        const currentStorage = computeStorageSummary(user.id, plan);
+        const incomingBytes = files.reduce((sum, f) => sum + f.size, 0);
+        if (currentStorage.usedBytes + incomingBytes > currentStorage.limitBytes) {
+          res.status(403).json({
+            error: `Espaço insuficiente no plano ${plan.name}. Libere espaço aguardando publicações automáticas ou faça upgrade.`,
+          });
+          return;
+        }
+
+        const userMediaDir = getUserMediaDir(user.id);
+        const userThumbsDir = getUserThumbsDir(user.id);
+        const maxOrder = db.media
+          .filter((m) => m.userId === user.id)
+          .reduce((max, m) => Math.max(max, m.orderIndex), -1);
+
+        const created: StoredMedia[] = [];
+        for (let i = 0; i < files.length; i += 1) {
+          const file = files[i];
+          const mediaId = newId('med');
+          const mediaType: 'image' | 'video' = file.mimetype.startsWith('video/') ? 'video' : 'image';
+          const safeFilename = path.basename(file.originalname || `${mediaType}_${i + 1}`).slice(0, 120);
+
+          // Encrypt original file before saving locally and to Cloud Storage / Firestore
+          const encryptedBuf = encryptBuffer(file.buffer);
+          const encRelative = path.join(user.id, `${mediaId}.enc`);
+          const encAbsolute = safeResolveInside(MEDIA_DIR, encRelative);
+          fs.mkdirSync(userMediaDir, { recursive: true });
+          fs.writeFileSync(encAbsolute, encryptedBuf);
+
+          // Save compact thumbnail separately (retained in Firestore even after original deletion!)
+          let thumbExt = 'svg';
+          let thumbBuffer: Buffer;
+          const candidateThumb = thumbsArray[i];
+          if (typeof candidateThumb === 'string' && candidateThumb.startsWith('data:image/jpeg;base64,')) {
+            thumbExt = 'jpg';
+            thumbBuffer = Buffer.from(candidateThumb.replace('data:image/jpeg;base64,', ''), 'base64');
+          } else if (ALLOWED_IMAGE_MIMES.includes(file.mimetype) && file.size <= 140 * 1024) {
+            thumbExt = file.mimetype === 'image/png' ? 'png' : 'jpg';
+            thumbBuffer = file.buffer;
+          } else {
+            thumbExt = 'svg';
+            thumbBuffer = Buffer.from(buildFallbackThumbSvg(safeFilename, mediaType), 'utf8');
+          }
+
+          const thumbMime =
+            thumbExt === 'png' ? 'image/png' : thumbExt === 'svg' ? 'image/svg+xml' : 'image/jpeg';
+          const thumbDataUrl =
+            thumbBuffer.length <= 140 * 1024
+              ? `data:${thumbMime};base64,${thumbBuffer.toString('base64')}`
+              : `data:image/svg+xml;base64,${Buffer.from(buildFallbackThumbSvg(safeFilename, mediaType), 'utf8').toString('base64')}`;
+
+          const thumbRelative = path.join(user.id, `${mediaId}.${thumbExt}`);
+          const thumbAbsolute = safeResolveInside(THUMBS_DIR, thumbRelative);
+          fs.mkdirSync(userThumbsDir, { recursive: true });
+          fs.writeFileSync(thumbAbsolute, thumbBuffer);
+
+          const metaInfo = metasArray[i] || {};
+          const item: StoredMedia = {
+            id: mediaId,
+            userId: user.id,
+            filename: safeFilename,
+            mimeType: file.mimetype,
+            mediaType,
+            originalSizeBytes: file.size,
+            thumbSizeBytes: thumbBuffer.length,
+            source: 'upload',
+            deleteFromDriveOnPublish: false,
+            encryptedFilePath: encRelative,
+            hasOriginalFile: true,
+            thumbPath: thumbRelative,
+            thumbDataUrl,
+            width: typeof metaInfo.width === 'number' ? metaInfo.width : undefined,
+            height: typeof metaInfo.height === 'number' ? metaInfo.height : undefined,
+            aspectRatioLabel: typeof metaInfo.aspectRatioLabel === 'string' ? metaInfo.aspectRatioLabel.slice(0, 20) : undefined,
+            isVertical916: typeof metaInfo.isVertical916 === 'boolean' ? metaInfo.isVertical916 : undefined,
+            durationSec: typeof metaInfo.durationSec === 'number' ? metaInfo.durationSec : undefined,
+            orderIndex: maxOrder + 1 + i,
+            createdAt: new Date().toISOString(),
+          };
+          await persistMediaToFirestore(req.firebaseIdToken, item, encryptedBuf);
+          db.media.push(item);
+          created.push(item);
+        }
+
+        addAuditLog('media_upload', `${created.length} arquivo(s) salvo(s) com criptografia AES-256-GCM.`, user.id);
+        saveDb();
+        res.status(201).json({
+          uploaded: created.map(toPublicMedia),
+          dashboard: buildDashboardSnapshot(user, req),
         });
-        return;
-      }
-
-      const userMediaDir = getUserMediaDir(user.id);
-      const userThumbsDir = getUserThumbsDir(user.id);
-      const maxOrder = db.media
-        .filter((m) => m.userId === user.id)
-        .reduce((max, m) => Math.max(max, m.orderIndex), -1);
-
-      const created: StoredMedia[] = [];
-      files.forEach((file, i) => {
-        const mediaId = newId('med');
-        const mediaType: 'image' | 'video' = file.mimetype.startsWith('video/') ? 'video' : 'image';
-        const safeFilename = path.basename(file.originalname || `${mediaType}_${i + 1}`).slice(0, 120);
-
-        // Encrypt original file before writing to disk
-        const encRelative = path.join(user.id, `${mediaId}.enc`);
-        const encAbsolute = safeResolveInside(MEDIA_DIR, encRelative);
-        fs.mkdirSync(userMediaDir, { recursive: true });
-        fs.writeFileSync(encAbsolute, encryptBuffer(file.buffer));
-
-        // Save compact thumbnail separately (retained after original deletion!)
-        let thumbExt = 'svg';
-        let thumbBuffer: Buffer;
-        const candidateThumb = thumbsArray[i];
-        if (typeof candidateThumb === 'string' && candidateThumb.startsWith('data:image/jpeg;base64,')) {
-          thumbExt = 'jpg';
-          thumbBuffer = Buffer.from(candidateThumb.replace('data:image/jpeg;base64,', ''), 'base64');
-        } else if (ALLOWED_IMAGE_MIMES.includes(file.mimetype) && file.size <= 4 * 1024 * 1024) {
-          thumbExt = file.mimetype === 'image/png' ? 'png' : 'jpg';
-          thumbBuffer = file.buffer;
-        } else {
-          thumbExt = 'svg';
-          thumbBuffer = Buffer.from(buildFallbackThumbSvg(safeFilename, mediaType), 'utf8');
-        }
-
-        const thumbRelative = path.join(user.id, `${mediaId}.${thumbExt}`);
-        const thumbAbsolute = safeResolveInside(THUMBS_DIR, thumbRelative);
-        fs.mkdirSync(userThumbsDir, { recursive: true });
-        fs.writeFileSync(thumbAbsolute, thumbBuffer);
-
-        const metaInfo = metasArray[i] || {};
-        const item: StoredMedia = {
-          id: mediaId,
-          userId: user.id,
-          filename: safeFilename,
-          mimeType: file.mimetype,
-          mediaType,
-          originalSizeBytes: file.size,
-          thumbSizeBytes: thumbBuffer.length,
-          source: 'upload',
-          deleteFromDriveOnPublish: false,
-          encryptedFilePath: encRelative,
-          thumbPath: thumbRelative,
-          width: typeof metaInfo.width === 'number' ? metaInfo.width : undefined,
-          height: typeof metaInfo.height === 'number' ? metaInfo.height : undefined,
-          aspectRatioLabel: typeof metaInfo.aspectRatioLabel === 'string' ? metaInfo.aspectRatioLabel.slice(0, 20) : undefined,
-          isVertical916: typeof metaInfo.isVertical916 === 'boolean' ? metaInfo.isVertical916 : undefined,
-          durationSec: typeof metaInfo.durationSec === 'number' ? metaInfo.durationSec : undefined,
-          orderIndex: maxOrder + 1 + i,
-          createdAt: new Date().toISOString(),
-        };
-        db.media.push(item);
-        created.push(item);
-      });
-
-      addAuditLog('media_upload', `${created.length} arquivo(s) salvo(s) com criptografia AES-256-GCM.`, user.id);
-      saveDb();
-      res.status(201).json({
-        uploaded: created.map(toPublicMedia),
-        dashboard: buildDashboardSnapshot(user),
+      })().catch((uploadErr) => {
+        console.error('[Media Upload Error]', uploadErr);
+        res.status(500).json({ error: 'Falha ao salvar mídia no armazenamento persistente.' });
       });
     });
   });
 
   // Google Drive sample folder import (clearly marked demo until Google OAuth is verified)
-  app.post('/api/media/import-drive', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/media/import-drive', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
     const deleteFromDrive = Boolean(req.body?.deleteFromDriveOnPublish);
@@ -983,27 +1098,35 @@ async function bootstrapServer() {
       .reduce((max, m) => Math.max(max, m.orderIndex), -1);
 
     const created: StoredMedia[] = [];
-    sampleItems.forEach((sample, i) => {
+    for (let i = 0; i < sampleItems.length; i += 1) {
+      const sample = sampleItems[i];
       const assetPath = safeResolveInside(path.resolve(process.cwd(), 'src/assets/images'), sample.assetFile);
       const rawBuf = fs.existsSync(assetPath)
         ? fs.readFileSync(assetPath)
         : Buffer.from(buildFallbackThumbSvg(sample.name, 'image'), 'utf8');
 
       const mediaId = newId('med');
+      const encryptedBuf = encryptBuffer(rawBuf);
       const encRelative = path.join(user.id, `${mediaId}.enc`);
       fs.mkdirSync(userMediaDir, { recursive: true });
-      fs.writeFileSync(safeResolveInside(MEDIA_DIR, encRelative), encryptBuffer(rawBuf));
+      fs.writeFileSync(safeResolveInside(MEDIA_DIR, encRelative), encryptedBuf);
 
       const ext = fs.existsSync(assetPath) ? 'jpg' : 'svg';
       const thumbRelative = path.join(user.id, `${mediaId}.${ext}`);
       fs.mkdirSync(userThumbsDir, { recursive: true });
       fs.writeFileSync(safeResolveInside(THUMBS_DIR, thumbRelative), rawBuf);
 
+      const thumbMime = ext === 'jpg' ? 'image/jpeg' : 'image/svg+xml';
+      const thumbDataUrl =
+        rawBuf.length <= 140 * 1024
+          ? `data:${thumbMime};base64,${rawBuf.toString('base64')}`
+          : `data:image/svg+xml;base64,${Buffer.from(buildFallbackThumbSvg(sample.name, 'image'), 'utf8').toString('base64')}`;
+
       const item: StoredMedia = {
         id: mediaId,
         userId: user.id,
         filename: sample.name,
-        mimeType: ext === 'jpg' ? 'image/jpeg' : 'image/svg+xml',
+        mimeType: thumbMime,
         mediaType: 'image',
         originalSizeBytes: rawBuf.length,
         thumbSizeBytes: Math.min(rawBuf.length, 48 * 1024),
@@ -1011,13 +1134,16 @@ async function bootstrapServer() {
         driveFileId: sample.driveId,
         deleteFromDriveOnPublish: deleteFromDrive,
         encryptedFilePath: encRelative,
+        hasOriginalFile: true,
         thumbPath: thumbRelative,
+        thumbDataUrl,
         orderIndex: maxOrder + 1 + i,
         createdAt: new Date().toISOString(),
       };
+      await persistMediaToFirestore(req.firebaseIdToken, item, encryptedBuf);
       db.media.push(item);
       created.push(item);
-    });
+    }
 
     addAuditLog(
       'drive_import',
@@ -1027,7 +1153,7 @@ async function bootstrapServer() {
     saveDb();
     res.status(201).json({
       imported: created.map(toPublicMedia),
-      dashboard: buildDashboardSnapshot(user),
+      dashboard: buildDashboardSnapshot(user, req),
     });
   });
 
@@ -1041,34 +1167,51 @@ async function bootstrapServer() {
     }
     try {
       const resolved = safeResolveInside(THUMBS_DIR, media.thumbPath);
-      if (!fs.existsSync(resolved)) {
-        res.status(404).end();
+      if (fs.existsSync(resolved)) {
+        const ext = path.extname(resolved).toLowerCase();
+        const contentType =
+          ext === '.png' ? 'image/png' : ext === '.svg' ? 'image/svg+xml' : 'image/jpeg';
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Cache-Control', 'private, max-age=3600');
+        fs.createReadStream(resolved).pipe(res);
         return;
       }
-      const ext = path.extname(resolved).toLowerCase();
-      const contentType =
-        ext === '.png' ? 'image/png' : ext === '.svg' ? 'image/svg+xml' : 'image/jpeg';
-      res.setHeader('Content-Type', contentType);
-      res.setHeader('Cache-Control', 'private, max-age=3600');
-      fs.createReadStream(resolved).pipe(res);
     } catch {
-      res.status(404).end();
+      // fall through to Firestore-persisted thumbnail data URL
     }
+
+    if (media.thumbDataUrl && media.thumbDataUrl.startsWith('data:')) {
+      const commaIdx = media.thumbDataUrl.indexOf(',');
+      if (commaIdx > 0) {
+        const header = media.thumbDataUrl.slice(5, commaIdx);
+        const b64 = media.thumbDataUrl.slice(commaIdx + 1);
+        const mime = header.split(';')[0] || 'image/jpeg';
+        res.setHeader('Content-Type', mime);
+        res.setHeader('Cache-Control', 'private, max-age=3600');
+        res.send(Buffer.from(b64, 'base64'));
+        return;
+      }
+    }
+    res.status(404).end();
   });
 
-  app.post('/api/media/reorder', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/media/reorder', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const orderedIds = Array.isArray(req.body?.orderedIds) ? (req.body.orderedIds as string[]) : [];
     const db = getDb();
-    orderedIds.forEach((id, idx) => {
+    for (let idx = 0; idx < orderedIds.length; idx += 1) {
+      const id = orderedIds[idx];
       const item = db.media.find((m) => m.id === id && m.userId === user.id);
-      if (item) item.orderIndex = idx;
-    });
+      if (item) {
+        item.orderIndex = idx;
+        await updateMediaOrderInFirestore(req.firebaseIdToken, item);
+      }
+    }
     saveDb();
-    res.json({ ok: true, dashboard: buildDashboardSnapshot(user) });
+    res.json({ ok: true, dashboard: buildDashboardSnapshot(user, req) });
   });
 
-  app.delete('/api/media/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/media/:id', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
     const idx = db.media.findIndex((m) => m.id === req.params.id && m.userId === user.id);
@@ -1077,6 +1220,7 @@ async function bootstrapServer() {
       return;
     }
     const [media] = db.media.splice(idx, 1);
+    await deleteMediaFromFirestore(req.firebaseIdToken, media);
     if (media.encryptedFilePath) {
       try {
         const p = safeResolveInside(MEDIA_DIR, media.encryptedFilePath);
@@ -1091,13 +1235,19 @@ async function bootstrapServer() {
     } catch {
       // ignore
     }
+    const postsToRemove = db.posts.filter(
+      (p) => p.userId === user.id && p.mediaId === media.id && p.status !== 'published',
+    );
+    for (const p of postsToRemove) {
+      await deletePostFromFirestore(req.firebaseIdToken, user.id, p.id);
+    }
     db.posts = db.posts.filter((p) => !(p.userId === user.id && p.mediaId === media.id && p.status !== 'published'));
     saveDb();
-    res.json({ ok: true, dashboard: buildDashboardSnapshot(user) });
+    res.json({ ok: true, dashboard: buildDashboardSnapshot(user, req) });
   });
 
   // ---- Saved Hashtags ----
-  app.post('/api/hashtags', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/hashtags', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const name = String(req.body?.name || '').trim().slice(0, 40);
     const tags = String(req.body?.tags || '').trim().slice(0, 400);
@@ -1106,21 +1256,24 @@ async function bootstrapServer() {
       return;
     }
     const db = getDb();
-    db.hashtags.push({ id: newId('ht'), userId: user.id, name, tags });
+    const entry: StoredHashtag = { id: newId('ht'), userId: user.id, name, tags };
+    await persistHashtagToFirestore(req.firebaseIdToken, entry);
+    db.hashtags.push(entry);
     saveDb();
-    res.status(201).json({ dashboard: buildDashboardSnapshot(user) });
+    res.status(201).json({ dashboard: buildDashboardSnapshot(user, req) });
   });
 
-  app.delete('/api/hashtags/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/hashtags/:id', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
+    await deleteHashtagFromFirestore(req.firebaseIdToken, user.id, String(req.params.id));
     db.hashtags = db.hashtags.filter((h) => !(h.id === req.params.id && h.userId === user.id));
     saveDb();
-    res.json({ dashboard: buildDashboardSnapshot(user) });
+    res.json({ dashboard: buildDashboardSnapshot(user, req) });
   });
 
   // ---- Posts Batch Scheduling & Queue ----
-  app.post('/api/posts/batch', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/posts/batch', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
     const plan = getUserPlan(user);
@@ -1184,16 +1337,17 @@ async function bootstrapServer() {
         createdAt: nowIso,
         updatedAt: nowIso,
       };
+      await persistPostToFirestore(req.firebaseIdToken, post, true);
       db.posts.push(post);
       created.push(post);
     }
 
     addAuditLog('batch_schedule', `${created.length} post(s) agendado(s) em lote.`, user.id);
     saveDb();
-    res.status(201).json({ count: created.length, dashboard: buildDashboardSnapshot(user) });
+    res.status(201).json({ count: created.length, dashboard: buildDashboardSnapshot(user, req) });
   });
 
-  app.patch('/api/posts/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.patch('/api/posts/:id', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
     const post = db.posts.find((p) => p.id === req.params.id && p.userId === user.id);
@@ -1231,11 +1385,14 @@ async function bootstrapServer() {
       }
     }
     post.updatedAt = new Date().toISOString();
+    if (post.status !== 'published') {
+      await persistPostToFirestore(req.firebaseIdToken, post, false);
+    }
     saveDb();
-    res.json({ dashboard: buildDashboardSnapshot(user) });
+    res.json({ dashboard: buildDashboardSnapshot(user, req) });
   });
 
-  app.post('/api/posts/:id/duplicate', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/posts/:id/duplicate', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
     const source = db.posts.find((p) => p.id === req.params.id && p.userId === user.id);
@@ -1253,7 +1410,7 @@ async function bootstrapServer() {
       return;
     }
     const nowIso = new Date().toISOString();
-    db.posts.push({
+    const duplicated: StoredPost = {
       ...source,
       id: newId('post'),
       status: source.accountIds.length > 0 ? 'scheduled' : 'draft',
@@ -1265,12 +1422,14 @@ async function bootstrapServer() {
       results: [],
       createdAt: nowIso,
       updatedAt: nowIso,
-    });
+    };
+    await persistPostToFirestore(req.firebaseIdToken, duplicated, true);
+    db.posts.push(duplicated);
     saveDb();
-    res.status(201).json({ dashboard: buildDashboardSnapshot(user) });
+    res.status(201).json({ dashboard: buildDashboardSnapshot(user, req) });
   });
 
-  app.post('/api/posts/:id/publish-now', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/posts/:id/publish-now', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
     const post = db.posts.find((p) => p.id === req.params.id && p.userId === user.id);
@@ -1283,15 +1442,30 @@ async function bootstrapServer() {
       saveDb();
     }
     const updated = publishPostById(post.id, { force: true });
-    res.json({ post: updated, dashboard: buildDashboardSnapshot(user) });
+    if (updated) {
+      await persistPostToFirestore(req.firebaseIdToken, updated, false);
+      if (updated.status === 'published') {
+        const media = db.media.find((m) => m.id === updated.mediaId && m.userId === user.id);
+        if (media) {
+          await cleanupMediaOriginalInFirestore(req.firebaseIdToken, media);
+        }
+        for (const accId of updated.accountIds) {
+          const acc = db.accounts.find((a) => a.id === accId && a.userId === user.id);
+          if (acc) await persistAccountToFirestore(req.firebaseIdToken, acc, false);
+        }
+      }
+      saveDb();
+    }
+    res.json({ post: updated, dashboard: buildDashboardSnapshot(user, req) });
   });
 
-  app.delete('/api/posts/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/posts/:id', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
+    await deletePostFromFirestore(req.firebaseIdToken, user.id, String(req.params.id));
     db.posts = db.posts.filter((p) => !(p.id === req.params.id && p.userId === user.id));
     saveDb();
-    res.json({ ok: true, dashboard: buildDashboardSnapshot(user) });
+    res.json({ ok: true, dashboard: buildDashboardSnapshot(user, req) });
   });
 
   // ---- Asaas Sandbox / Production Billing ----
@@ -1381,14 +1555,15 @@ async function bootstrapServer() {
       createdAt: new Date().toISOString(),
     };
 
+    await persistPaymentToFirestore(req.firebaseIdToken, payment, true);
     db.payments.push(payment);
     addAuditLog('payment_created', `Cobrança ${env} (${method}) criada para plano ${plan.name}.`, user.id);
     saveDb();
 
-    res.status(201).json({ payment, dashboard: buildDashboardSnapshot(user) });
+    res.status(201).json({ payment, dashboard: buildDashboardSnapshot(user, req) });
   });
 
-  app.post('/api/payments/:id/confirm-sandbox', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/payments/:id/confirm-sandbox', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
     const payment = db.payments.find((p) => p.id === req.params.id && p.userId === user.id);
@@ -1406,12 +1581,14 @@ async function bootstrapServer() {
     user.subscriptionStatus = 'active';
     user.cancelAtPeriodEnd = false;
     user.accessUntil = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    await persistPaymentToFirestore(req.firebaseIdToken, payment, false);
+    await syncUserProfileToFirestore(req.firebaseIdToken, user);
     addAuditLog('payment_confirmed', `Pagamento sandbox ${payment.asaasPaymentId} confirmado. Plano ${payment.planId} liberado preservando dados da demo.`, user.id);
     saveDb();
-    res.json({ payment, dashboard: buildDashboardSnapshot(user) });
+    res.json({ payment, dashboard: buildDashboardSnapshot(user, req) });
   });
 
-  app.post('/api/subscription/cancel', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/subscription/cancel', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     if (user.planId === 'free' || user.subscriptionStatus !== 'active') {
       res.status(400).json({ error: 'Você não possui assinatura paga ativa para cancelar.' });
@@ -1421,13 +1598,14 @@ async function bootstrapServer() {
     if (!user.accessUntil) {
       user.accessUntil = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
     }
+    await syncUserProfileToFirestore(req.firebaseIdToken, user);
     addAuditLog(
       'subscription_cancel',
       `Renovação cancelada pelo cliente. Acesso mantido até ${user.accessUntil}.`,
       user.id,
     );
     saveDb();
-    res.json({ ok: true, dashboard: buildDashboardSnapshot(user) });
+    res.json({ ok: true, dashboard: buildDashboardSnapshot(user, req) });
   });
 
   app.post('/api/webhooks/asaas', (req, res) => {
@@ -1506,9 +1684,11 @@ async function bootstrapServer() {
     res.send(JSON.stringify(payload, null, 2));
   });
 
-  app.delete('/api/lgpd/account', requireAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/lgpd/account', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
+
+    await deleteAllUserDataFromFirestore(req.firebaseIdToken, user.id);
 
     // Remove isolated client media and thumbnail directories
     try {
@@ -1538,12 +1718,12 @@ async function bootstrapServer() {
   app.get('/api/mcp/config', requireAuth, (req: AuthedRequest, res) => {
     res.json({
       endpointUrl: resolveMcpEndpointUrl(req),
-      dashboard: buildDashboardSnapshot(req.user!),
+      dashboard: buildDashboardSnapshot(req.user!, req),
       toolsCount: MCP_TOOLS.length,
     });
   });
 
-  app.post('/api/mcp/keys', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/mcp/keys', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
     const label = String(req.body?.label || 'Chave Muse').trim().slice(0, 60) || 'Chave Muse';
@@ -1577,6 +1757,7 @@ async function bootstrapServer() {
       createdAt: new Date().toISOString(),
     };
 
+    await persistMcpKeyToFirestore(req.firebaseIdToken, entry, true);
     db.mcpKeys.push(entry);
     addAuditLog('mcp_key_created', `Chave MCP "${label}" (${assistantName}) criada.`, user.id);
     saveDb();
@@ -1584,11 +1765,11 @@ async function bootstrapServer() {
     res.status(201).json({
       secretKey: secret,
       key: toPublicMcpKey(entry),
-      dashboard: buildDashboardSnapshot(user),
+      dashboard: buildDashboardSnapshot(user, req),
     });
   });
 
-  app.patch('/api/mcp/keys/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.patch('/api/mcp/keys/:id', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
     const key = db.mcpKeys.find((k) => k.id === req.params.id && k.userId === user.id && !k.revokedAt);
@@ -1609,12 +1790,13 @@ async function bootstrapServer() {
     if (typeof req.body?.requireConfirmBatchDelete === 'boolean') {
       key.requireConfirmBatchDelete = req.body.requireConfirmBatchDelete;
     }
+    await persistMcpKeyToFirestore(req.firebaseIdToken, key, false);
     addAuditLog('mcp_key_updated', `Permissões da chave MCP "${key.label}" atualizadas.`, user.id);
     saveDb();
-    res.json({ key: toPublicMcpKey(key), dashboard: buildDashboardSnapshot(user) });
+    res.json({ key: toPublicMcpKey(key), dashboard: buildDashboardSnapshot(user, req) });
   });
 
-  app.delete('/api/mcp/keys/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/mcp/keys/:id', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
     const key = db.mcpKeys.find((k) => k.id === req.params.id && k.userId === user.id);
@@ -1624,20 +1806,21 @@ async function bootstrapServer() {
     }
     if (!key.revokedAt) {
       key.revokedAt = new Date().toISOString();
+      await persistMcpKeyToFirestore(req.firebaseIdToken, key, false);
       addAuditLog('mcp_key_revoked', `Chave MCP "${key.label}" revogada imediatamente.`, user.id);
       saveDb();
     }
-    res.json({ ok: true, dashboard: buildDashboardSnapshot(user) });
+    res.json({ ok: true, dashboard: buildDashboardSnapshot(user, req) });
   });
 
-  app.post('/api/mcp/demo-account', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/mcp/demo-account', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
     const existing = db.accounts.find(
       (a) => a.userId === user.id && a.handle === '@teste.avatix' && a.status !== 'revoked',
     );
     if (existing) {
-      res.json({ created: false, account: toPublicAccount(existing), dashboard: buildDashboardSnapshot(user) });
+      res.json({ created: false, account: toPublicAccount(existing), dashboard: buildDashboardSnapshot(user, req) });
       return;
     }
 
@@ -1668,10 +1851,11 @@ async function bootstrapServer() {
       lastCheckedAt: now.toISOString(),
       createdAt: now.toISOString(),
     };
+    await persistAccountToFirestore(req.firebaseIdToken, demoAcc, true);
     db.accounts.push(demoAcc);
     addAuditLog('account_demo_mcp', 'Conta fictícia @teste.avatix criada para testes com assistente MCP.', user.id);
     saveDb();
-    res.status(201).json({ created: true, account: toPublicAccount(demoAcc), dashboard: buildDashboardSnapshot(user) });
+    res.status(201).json({ created: true, account: toPublicAccount(demoAcc), dashboard: buildDashboardSnapshot(user, req) });
   });
 
   app.post('/api/mcp/test-connection', requireAuth, async (req: AuthedRequest, res) => {

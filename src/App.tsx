@@ -1,12 +1,20 @@
 import { useCallback, useEffect, useState } from 'react';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { doc, getDoc } from 'firebase/firestore';
+import { auth, db } from './firebase';
+import { OperationType, handleFirestoreError } from './lib/firestoreErrors';
 import type { DashboardSnapshot, Plan } from './types';
-import { apiRequest, setAuthToken } from './lib/api';
+import { apiRequest, getAuthToken, setAuthToken, setFirebaseTokenProvider } from './lib/api';
 import { AuthModal } from './components/AuthModal';
 import { OfflineBanner } from './components/BrandMark';
 import { LandingPage } from './components/LandingPage';
 import { LegalPage, type LegalPageType } from './components/LegalPage';
 import { McpDocsPage } from './components/McpDocsPage';
 import { Workspace, type WorkspaceTabId } from './components/Workspace';
+
+setFirebaseTokenProvider(() =>
+  auth.currentUser ? auth.currentUser.getIdToken() : Promise.resolve(null),
+);
 
 type RouteView = 'home' | LegalPageType | 'mcp';
 
@@ -55,27 +63,83 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const bootstrap = async () => {
+    let active = true;
+    let initialResolved = false;
+
+    const loadPublicPlans = async () => {
       try {
         const pub = await apiRequest<{ plans: Plan[] }>('/api/public/plans');
-        setPlans(pub.plans);
+        if (active) setPlans(pub.plans);
       } catch {
         // ignore public plans error
       }
-      try {
-        const snap = await apiRequest<DashboardSnapshot>('/api/dashboard');
-        setDashboard(snap);
-        setPlans(snap.plans);
-      } catch {
-        // not signed in
-      } finally {
-        setBooting(false);
-      }
     };
-    void bootstrap();
+    void loadPublicPlans();
+
+    const unsubscribe = onAuthStateChanged(auth, (fbUser) => {
+      void (async () => {
+        if (!active) return;
+        if (fbUser) {
+          try {
+            const snap = await apiRequest<DashboardSnapshot>('/api/dashboard');
+            if (!active) return;
+            setDashboard(snap);
+            setPlans(snap.plans);
+
+            try {
+              await getDoc(doc(db, 'users', fbUser.uid));
+            } catch (fsErr: unknown) {
+              const code =
+                typeof fsErr === 'object' && fsErr !== null && 'code' in fsErr
+                  ? String((fsErr as { code?: unknown }).code || '')
+                  : '';
+              if (code === 'permission-denied') {
+                handleFirestoreError(fsErr, OperationType.GET, `users/${fbUser.uid}`);
+              }
+            }
+          } catch {
+            // ignore transient dashboard load failure until retry
+          } finally {
+            initialResolved = true;
+            if (active) setBooting(false);
+          }
+          return;
+        }
+
+        if (!initialResolved || getAuthToken()) {
+          try {
+            const snap = await apiRequest<DashboardSnapshot>('/api/dashboard');
+            if (active) {
+              setDashboard(snap);
+              setPlans(snap.plans);
+            }
+          } catch {
+            if (active && initialResolved) {
+              setDashboard(null);
+            }
+          } finally {
+            initialResolved = true;
+            if (active) setBooting(false);
+          }
+        } else {
+          setDashboard(null);
+          setBooting(false);
+        }
+      })();
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, []);
 
   const handleLogout = async () => {
+    try {
+      await signOut(auth);
+    } catch {
+      // ignore
+    }
     try {
       await apiRequest('/api/auth/logout', { method: 'POST' });
     } catch {

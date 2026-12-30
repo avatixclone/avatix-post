@@ -1,0 +1,634 @@
+import type { McpAuditLogEntry } from '../src/types.ts';
+import { hashPassword, newId } from './crypto.ts';
+import type { VerifiedFirebaseUser } from './firebaseAuth.ts';
+import {
+  fsCreateDoc,
+  fsDeleteDoc,
+  fsGetDoc,
+  fsListCollection,
+  fsUpdateDoc,
+  storageDeleteObject,
+  storageDownloadEncrypted,
+  storageUploadEncrypted,
+} from './firestoreRest.ts';
+import {
+  getDb,
+  saveDb,
+  type StoredAccount,
+  type StoredHashtag,
+  type StoredMcpKey,
+  type StoredMedia,
+  type StoredPayment,
+  type StoredPost,
+  type StoredUser,
+} from './store.ts';
+
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'comercial@avatix.com.br').trim().toLowerCase();
+const CHUNK_RAW_BYTES = 480 * 1024; // ~640 KB base64 < 800 KB Firestore rule cap
+const MAX_CHUNKS_FALLBACK = 12; // ~5.7 MB fallback when Cloud Storage bucket is unavailable
+
+interface FirestoreUserDoc {
+  id: string;
+  name: string;
+  email: string;
+  role: 'user' | 'admin';
+  planId: string;
+  subscriptionStatus: 'demo' | 'active' | 'past_due' | 'canceled';
+  cancelAtPeriodEnd?: boolean;
+  accessUntil?: string;
+  lgpdConsentAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface FirestoreMediaDoc {
+  id: string;
+  userId: string;
+  filename: string;
+  mimeType: string;
+  mediaType: 'image' | 'video';
+  originalSizeBytes: number;
+  thumbSizeBytes: number;
+  source: 'upload' | 'google_drive';
+  driveFileId?: string;
+  deleteFromDriveOnPublish: boolean;
+  storageObjectPath?: string;
+  storageMode?: 'gcs' | 'firestore_chunks' | 'none';
+  chunkCount?: number;
+  hasOriginalFile: boolean;
+  originalDeletedAt?: string;
+  thumbDataUrl: string;
+  width?: number;
+  height?: number;
+  aspectRatioLabel?: string;
+  isVertical916?: boolean;
+  durationSec?: number;
+  orderIndex: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+function buildUserDocPayload(user: StoredUser): Record<string, unknown> {
+  return {
+    id: user.id,
+    name: user.name.slice(0, 120),
+    email: user.email.slice(0, 160),
+    role: user.role,
+    planId: user.planId,
+    subscriptionStatus: user.subscriptionStatus,
+    ...(user.cancelAtPeriodEnd !== undefined ? { cancelAtPeriodEnd: user.cancelAtPeriodEnd } : {}),
+    ...(user.accessUntil ? { accessUntil: user.accessUntil } : {}),
+    lgpdConsentAt: user.lgpdConsentAt,
+  };
+}
+
+function buildAccountDocPayload(account: StoredAccount): Record<string, unknown> {
+  return {
+    id: account.id,
+    userId: account.userId,
+    provider: account.provider,
+    handle: account.handle.slice(0, 100),
+    displayName: account.displayName.slice(0, 120),
+    status: account.status,
+    mode: account.mode,
+    encryptedAccessToken: account.encryptedAccessToken,
+    encryptedRefreshToken: account.encryptedRefreshToken,
+    tokenExpiresAt: account.tokenExpiresAt,
+    rateLimitRemaining: account.rateLimitRemaining,
+    lastCheckedAt: account.lastCheckedAt,
+  };
+}
+
+function buildMediaDocPayload(media: StoredMedia): Record<string, unknown> {
+  const thumbDataUrl = (media.thumbDataUrl || '').slice(0, 195000);
+  return {
+    id: media.id,
+    userId: media.userId,
+    filename: media.filename.slice(0, 180),
+    mimeType: media.mimeType.slice(0, 80),
+    mediaType: media.mediaType,
+    originalSizeBytes: media.originalSizeBytes,
+    thumbSizeBytes: media.thumbSizeBytes,
+    source: media.source,
+    ...(media.driveFileId ? { driveFileId: media.driveFileId.slice(0, 128) } : {}),
+    deleteFromDriveOnPublish: media.deleteFromDriveOnPublish,
+    ...(media.storageObjectPath ? { storageObjectPath: media.storageObjectPath.slice(0, 256) } : {}),
+    ...(media.storageMode ? { storageMode: media.storageMode } : {}),
+    ...(media.chunkCount !== undefined ? { chunkCount: media.chunkCount } : {}),
+    hasOriginalFile: Boolean(media.hasOriginalFile),
+    ...(media.originalDeletedAt ? { originalDeletedAt: media.originalDeletedAt } : {}),
+    thumbDataUrl,
+    ...(media.width !== undefined ? { width: media.width } : {}),
+    ...(media.height !== undefined ? { height: media.height } : {}),
+    ...(media.aspectRatioLabel ? { aspectRatioLabel: media.aspectRatioLabel.slice(0, 64) } : {}),
+    ...(media.isVertical916 !== undefined ? { isVertical916: media.isVertical916 } : {}),
+    ...(media.durationSec !== undefined ? { durationSec: media.durationSec } : {}),
+    orderIndex: media.orderIndex,
+  };
+}
+
+function buildPostDocPayload(post: StoredPost): Record<string, unknown> {
+  return {
+    id: post.id,
+    userId: post.userId,
+    mediaId: post.mediaId,
+    status: post.status,
+    scheduledAt: post.scheduledAt,
+    baseCaption: (post.baseCaption || '').slice(0, 4000),
+    networkCaptions: post.networkCaptions || {},
+    accountIds: (post.accountIds || []).slice(0, 25),
+    aiGenerated: Boolean(post.aiGenerated),
+    hashtags: (post.hashtags || []).slice(0, 50),
+    retryCount: post.retryCount ?? 0,
+    maxRetries: post.maxRetries ?? 3,
+    ...(post.nextRetryAt ? { nextRetryAt: post.nextRetryAt } : {}),
+    ...(post.lastError ? { lastError: post.lastError.slice(0, 500) } : {}),
+    ...(post.simulateError !== undefined ? { simulateError: post.simulateError } : {}),
+    ...(post.publishedAt ? { publishedAt: post.publishedAt } : {}),
+    results: (post.results || []).slice(0, 25),
+  };
+}
+
+function buildPaymentDocPayload(payment: StoredPayment): Record<string, unknown> {
+  return {
+    id: payment.id,
+    userId: payment.userId,
+    planId: payment.planId,
+    method: payment.method,
+    status: payment.status,
+    amountCents: payment.amountCents,
+    asaasPaymentId: payment.asaasPaymentId.slice(0, 128),
+    ...(payment.pixCopyPaste ? { pixCopyPaste: payment.pixCopyPaste.slice(0, 2048) } : {}),
+    ...(payment.invoiceUrl ? { invoiceUrl: payment.invoiceUrl.slice(0, 512) } : {}),
+    environment: payment.environment,
+    ...(payment.paidAt ? { paidAt: payment.paidAt } : {}),
+  };
+}
+
+function buildMcpKeyDocPayload(key: StoredMcpKey): Record<string, unknown> {
+  return {
+    id: key.id,
+    userId: key.userId,
+    label: key.label.slice(0, 80),
+    assistantName: key.assistantName.slice(0, 80),
+    keyPrefix: key.keyPrefix.slice(0, 32),
+    keyHash: key.keyHash,
+    scopes: key.scopes.slice(0, 5),
+    requireConfirmPublish: Boolean(key.requireConfirmPublish),
+    requireConfirmBatchDelete: Boolean(key.requireConfirmBatchDelete),
+    ...(key.lastUsedAt ? { lastUsedAt: key.lastUsedAt } : {}),
+    ...(key.revokedAt ? { revokedAt: key.revokedAt } : {}),
+  };
+}
+
+export async function ensureAndHydrateUserFromFirestore(
+  idToken: string,
+  fbUser: VerifiedFirebaseUser,
+): Promise<StoredUser> {
+  const uid = fbUser.uid;
+  let userDoc = await fsGetDoc<FirestoreUserDoc>(idToken, `users/${uid}`);
+  const now = new Date().toISOString();
+
+  if (!userDoc) {
+    const newUser: StoredUser = {
+      id: uid,
+      name: fbUser.name,
+      email: fbUser.email,
+      passwordHash: hashPassword(newId('fbpass')),
+      role: fbUser.email === ADMIN_EMAIL ? 'admin' : 'user',
+      planId: 'free',
+      subscriptionStatus: 'demo',
+      createdAt: now,
+      lgpdConsentAt: now,
+    };
+    await fsCreateDoc(idToken, `users/${uid}`, buildUserDocPayload(newUser), ['createdAt', 'updatedAt']);
+
+    const starterHashtag: StoredHashtag = {
+      id: newId('ht'),
+      userId: uid,
+      name: 'Pequeno negócio BR',
+      tags: '#pequenonegocio #empreendedorismo #novidades #dicas #brasil',
+    };
+    await fsCreateDoc(
+      idToken,
+      `users/${uid}/hashtags/${starterHashtag.id}`,
+      {
+        id: starterHashtag.id,
+        userId: uid,
+        name: starterHashtag.name,
+        tags: starterHashtag.tags,
+      },
+      ['createdAt'],
+    );
+    userDoc = {
+      ...buildUserDocPayload(newUser),
+      createdAt: now,
+      updatedAt: now,
+    } as FirestoreUserDoc;
+  }
+
+  // Load all user-scoped subcollections straight from Firestore in parallel
+  const [accounts, mediaDocs, posts, hashtags, payments, mcpKeys, mcpLogs] = await Promise.all([
+    fsListCollection<StoredAccount>(idToken, `users/${uid}/accounts`),
+    fsListCollection<FirestoreMediaDoc>(idToken, `users/${uid}/media`),
+    fsListCollection<StoredPost>(idToken, `users/${uid}/posts`),
+    fsListCollection<StoredHashtag & { createdAt?: string }>(idToken, `users/${uid}/hashtags`),
+    fsListCollection<StoredPayment>(idToken, `users/${uid}/payments`),
+    fsListCollection<StoredMcpKey>(idToken, `users/${uid}/mcpKeys`),
+    fsListCollection<McpAuditLogEntry>(idToken, `users/${uid}/mcpLogs`),
+  ]);
+
+  const db = getDb();
+  const existingLocalUser = db.users.find((u) => u.id === uid);
+  const storedUser: StoredUser = {
+    id: uid,
+    name: userDoc.name,
+    email: userDoc.email,
+    passwordHash: existingLocalUser?.passwordHash || hashPassword(newId('fbpass')),
+    role: userDoc.role,
+    planId: userDoc.planId,
+    subscriptionStatus: userDoc.subscriptionStatus,
+    cancelAtPeriodEnd: userDoc.cancelAtPeriodEnd,
+    accessUntil: userDoc.accessUntil,
+    createdAt: userDoc.createdAt || now,
+    lgpdConsentAt: userDoc.lgpdConsentAt || now,
+  };
+
+  // Replace this user's working slice with authoritative Firestore records
+  db.users = db.users.filter((u) => u.id !== uid);
+  db.users.push(storedUser);
+
+  db.accounts = db.accounts.filter((a) => a.userId !== uid).concat(accounts);
+
+  const existingLocalMedia = new Map(
+    db.media.filter((m) => m.userId === uid).map((m) => [m.id, m]),
+  );
+  const hydratedMedia: StoredMedia[] = mediaDocs.map((m) => {
+    const prev = existingLocalMedia.get(m.id);
+    return {
+      id: m.id,
+      userId: m.userId,
+      filename: m.filename,
+      mimeType: m.mimeType,
+      mediaType: m.mediaType,
+      originalSizeBytes: m.originalSizeBytes,
+      thumbSizeBytes: m.thumbSizeBytes,
+      source: m.source,
+      driveFileId: m.driveFileId,
+      deleteFromDriveOnPublish: m.deleteFromDriveOnPublish,
+      encryptedFilePath: prev?.encryptedFilePath,
+      storageObjectPath: m.storageObjectPath,
+      storageMode: m.storageMode,
+      chunkCount: m.chunkCount,
+      hasOriginalFile: m.hasOriginalFile,
+      originalDeletedAt: m.originalDeletedAt,
+      thumbPath: prev?.thumbPath || `${uid}/${m.id}.jpg`,
+      thumbDataUrl: m.thumbDataUrl,
+      width: m.width,
+      height: m.height,
+      aspectRatioLabel: m.aspectRatioLabel,
+      isVertical916: m.isVertical916,
+      durationSec: m.durationSec,
+      orderIndex: m.orderIndex,
+      createdAt: m.createdAt,
+    };
+  });
+  db.media = db.media.filter((m) => m.userId !== uid).concat(hydratedMedia);
+  db.posts = db.posts.filter((p) => p.userId !== uid).concat(posts);
+  db.hashtags = db.hashtags
+    .filter((h) => h.userId !== uid)
+    .concat(hashtags.map(({ id, userId, name, tags }) => ({ id, userId, name, tags })));
+  db.payments = db.payments.filter((p) => p.userId !== uid).concat(payments);
+  db.mcpKeys = db.mcpKeys.filter((k) => k.userId !== uid).concat(mcpKeys);
+  db.mcpLogs = db.mcpLogs
+    .filter((l) => l.userId !== uid)
+    .concat(mcpLogs)
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+  saveDb();
+  return storedUser;
+}
+
+export async function syncUserProfileToFirestore(idToken: string | undefined, user: StoredUser): Promise<void> {
+  if (!idToken) return;
+  await fsUpdateDoc(idToken, `users/${user.id}`, {
+    name: user.name.slice(0, 120),
+    planId: user.planId,
+    subscriptionStatus: user.subscriptionStatus,
+    ...(user.cancelAtPeriodEnd !== undefined ? { cancelAtPeriodEnd: user.cancelAtPeriodEnd } : {}),
+    ...(user.accessUntil ? { accessUntil: user.accessUntil } : {}),
+  });
+}
+
+export async function persistAccountToFirestore(
+  idToken: string | undefined,
+  account: StoredAccount,
+  isNew: boolean,
+): Promise<void> {
+  if (!idToken) return;
+  const path = `users/${account.userId}/accounts/${account.id}`;
+  if (isNew) {
+    await fsCreateDoc(idToken, path, buildAccountDocPayload(account), ['createdAt', 'updatedAt']);
+  } else {
+    await fsUpdateDoc(idToken, path, {
+      handle: account.handle.slice(0, 100),
+      displayName: account.displayName.slice(0, 120),
+      status: account.status,
+      mode: account.mode,
+      encryptedAccessToken: account.encryptedAccessToken,
+      encryptedRefreshToken: account.encryptedRefreshToken,
+      tokenExpiresAt: account.tokenExpiresAt,
+      rateLimitRemaining: account.rateLimitRemaining,
+      lastCheckedAt: account.lastCheckedAt,
+    });
+  }
+}
+
+export async function deleteAccountFromFirestore(
+  idToken: string | undefined,
+  userId: string,
+  accountId: string,
+): Promise<void> {
+  if (!idToken) return;
+  await fsDeleteDoc(idToken, `users/${userId}/accounts/${accountId}`);
+}
+
+export async function persistMediaToFirestore(
+  idToken: string | undefined,
+  media: StoredMedia,
+  encryptedOriginalBuffer?: Buffer,
+): Promise<void> {
+  if (!idToken) return;
+  let storageMode: 'gcs' | 'firestore_chunks' | 'none' = media.storageMode || 'none';
+  let storageObjectPath = media.storageObjectPath;
+  let chunkCount = media.chunkCount;
+
+  if (encryptedOriginalBuffer && encryptedOriginalBuffer.length > 0) {
+    const objectPath = `users/${media.userId}/media/${media.id}.enc`;
+    const uploadedToGcs = await storageUploadEncrypted(idToken, objectPath, encryptedOriginalBuffer);
+    if (uploadedToGcs) {
+      storageMode = 'gcs';
+      storageObjectPath = objectPath;
+    } else {
+      const totalChunks = Math.ceil(encryptedOriginalBuffer.length / CHUNK_RAW_BYTES);
+      if (totalChunks <= MAX_CHUNKS_FALLBACK) {
+        storageMode = 'firestore_chunks';
+        chunkCount = totalChunks;
+      } else {
+        storageMode = 'none';
+      }
+    }
+    media.storageMode = storageMode;
+    media.storageObjectPath = storageObjectPath;
+    media.chunkCount = chunkCount;
+    media.hasOriginalFile = true;
+  }
+
+  await fsCreateDoc(
+    idToken,
+    `users/${media.userId}/media/${media.id}`,
+    buildMediaDocPayload(media),
+    ['createdAt', 'updatedAt'],
+  );
+
+  if (encryptedOriginalBuffer && storageMode === 'firestore_chunks' && chunkCount) {
+    for (let i = 0; i < chunkCount; i += 1) {
+      const slice = encryptedOriginalBuffer.subarray(i * CHUNK_RAW_BYTES, (i + 1) * CHUNK_RAW_BYTES);
+      const chunkId = `chunk_${i}`;
+      await fsCreateDoc(
+        idToken,
+        `users/${media.userId}/media/${media.id}/chunks/${chunkId}`,
+        {
+          id: chunkId,
+          userId: media.userId,
+          mediaId: media.id,
+          index: i,
+          dataB64: slice.toString('base64'),
+        },
+        ['createdAt'],
+      );
+    }
+  }
+}
+
+export async function updateMediaOrderInFirestore(
+  idToken: string | undefined,
+  media: StoredMedia,
+): Promise<void> {
+  if (!idToken) return;
+  await fsUpdateDoc(idToken, `users/${media.userId}/media/${media.id}`, {
+    orderIndex: media.orderIndex,
+  });
+}
+
+export async function loadEncryptedMediaFromCloud(
+  idToken: string | undefined,
+  media: StoredMedia,
+): Promise<Buffer | null> {
+  if (!idToken) return null;
+  if (media.storageMode === 'gcs' && media.storageObjectPath) {
+    const buf = await storageDownloadEncrypted(idToken, media.storageObjectPath);
+    if (buf) return buf;
+  }
+  if (media.storageMode === 'firestore_chunks' && media.chunkCount && media.chunkCount > 0) {
+    const chunks = await fsListCollection<{ index: number; dataB64: string }>(
+      idToken,
+      `users/${media.userId}/media/${media.id}/chunks`,
+      50,
+    );
+    chunks.sort((a, b) => a.index - b.index);
+    if (chunks.length > 0) {
+      return Buffer.concat(chunks.map((c) => Buffer.from(c.dataB64, 'base64')));
+    }
+  }
+  return null;
+}
+
+export async function cleanupMediaOriginalInFirestore(
+  idToken: string | undefined,
+  media: StoredMedia,
+): Promise<void> {
+  if (!idToken) return;
+  if (media.storageObjectPath) {
+    await storageDeleteObject(idToken, media.storageObjectPath);
+  }
+  if (media.chunkCount && media.chunkCount > 0) {
+    for (let i = 0; i < media.chunkCount; i += 1) {
+      await fsDeleteDoc(idToken, `users/${media.userId}/media/${media.id}/chunks/chunk_${i}`);
+    }
+  }
+  media.hasOriginalFile = false;
+  media.storageMode = 'none';
+  media.storageObjectPath = undefined;
+  media.chunkCount = 0;
+  await fsUpdateDoc(idToken, `users/${media.userId}/media/${media.id}`, {
+    hasOriginalFile: false,
+    originalDeletedAt: media.originalDeletedAt || new Date().toISOString(),
+    storageMode: 'none',
+    chunkCount: 0,
+  });
+}
+
+export async function deleteMediaFromFirestore(
+  idToken: string | undefined,
+  media: StoredMedia,
+): Promise<void> {
+  if (!idToken) return;
+  if (media.storageObjectPath) {
+    await storageDeleteObject(idToken, media.storageObjectPath);
+  }
+  if (media.chunkCount && media.chunkCount > 0) {
+    for (let i = 0; i < media.chunkCount; i += 1) {
+      await fsDeleteDoc(idToken, `users/${media.userId}/media/${media.id}/chunks/chunk_${i}`);
+    }
+  }
+  await fsDeleteDoc(idToken, `users/${media.userId}/media/${media.id}`);
+}
+
+export async function persistPostToFirestore(
+  idToken: string | undefined,
+  post: StoredPost,
+  isNew: boolean,
+): Promise<void> {
+  if (!idToken) return;
+  const path = `users/${post.userId}/posts/${post.id}`;
+  if (isNew) {
+    await fsCreateDoc(idToken, path, buildPostDocPayload(post), ['createdAt', 'updatedAt']);
+  } else {
+    await fsUpdateDoc(idToken, path, {
+      status: post.status,
+      scheduledAt: post.scheduledAt,
+      baseCaption: (post.baseCaption || '').slice(0, 4000),
+      networkCaptions: post.networkCaptions || {},
+      accountIds: (post.accountIds || []).slice(0, 25),
+      hashtags: (post.hashtags || []).slice(0, 50),
+      retryCount: post.retryCount ?? 0,
+      ...(post.nextRetryAt ? { nextRetryAt: post.nextRetryAt } : {}),
+      ...(post.lastError ? { lastError: post.lastError.slice(0, 500) } : {}),
+      ...(post.publishedAt ? { publishedAt: post.publishedAt } : {}),
+      results: (post.results || []).slice(0, 25),
+    });
+  }
+}
+
+export async function deletePostFromFirestore(
+  idToken: string | undefined,
+  userId: string,
+  postId: string,
+): Promise<void> {
+  if (!idToken) return;
+  await fsDeleteDoc(idToken, `users/${userId}/posts/${postId}`);
+}
+
+export async function persistHashtagToFirestore(
+  idToken: string | undefined,
+  hashtag: StoredHashtag,
+): Promise<void> {
+  if (!idToken) return;
+  await fsCreateDoc(
+    idToken,
+    `users/${hashtag.userId}/hashtags/${hashtag.id}`,
+    {
+      id: hashtag.id,
+      userId: hashtag.userId,
+      name: hashtag.name.slice(0, 80),
+      tags: hashtag.tags.slice(0, 1000),
+    },
+    ['createdAt'],
+  );
+}
+
+export async function deleteHashtagFromFirestore(
+  idToken: string | undefined,
+  userId: string,
+  hashtagId: string,
+): Promise<void> {
+  if (!idToken) return;
+  await fsDeleteDoc(idToken, `users/${userId}/hashtags/${hashtagId}`);
+}
+
+export async function persistPaymentToFirestore(
+  idToken: string | undefined,
+  payment: StoredPayment,
+  isNew: boolean,
+): Promise<void> {
+  if (!idToken) return;
+  const path = `users/${payment.userId}/payments/${payment.id}`;
+  if (isNew) {
+    await fsCreateDoc(idToken, path, buildPaymentDocPayload(payment), ['createdAt', 'updatedAt']);
+  } else {
+    await fsUpdateDoc(idToken, path, {
+      status: payment.status,
+      ...(payment.paidAt ? { paidAt: payment.paidAt } : {}),
+    });
+  }
+}
+
+export async function persistMcpKeyToFirestore(
+  idToken: string | undefined,
+  key: StoredMcpKey,
+  isNew: boolean,
+): Promise<void> {
+  if (!idToken) return;
+  const path = `users/${key.userId}/mcpKeys/${key.id}`;
+  if (isNew) {
+    await fsCreateDoc(idToken, path, buildMcpKeyDocPayload(key), ['createdAt', 'updatedAt']);
+  } else {
+    await fsUpdateDoc(idToken, path, {
+      ...(key.lastUsedAt ? { lastUsedAt: key.lastUsedAt } : {}),
+      ...(key.revokedAt ? { revokedAt: key.revokedAt } : {}),
+    });
+  }
+}
+
+export async function persistMcpLogToFirestore(
+  idToken: string | undefined,
+  log: McpAuditLogEntry,
+): Promise<void> {
+  if (!idToken) return;
+  await fsCreateDoc(
+    idToken,
+    `users/${log.userId}/mcpLogs/${log.id}`,
+    {
+      id: log.id,
+      userId: log.userId,
+      keyId: log.keyId.slice(0, 128),
+      keyLabel: log.keyLabel.slice(0, 80),
+      assistantName: log.assistantName.slice(0, 80),
+      toolName: log.toolName.slice(0, 64),
+      ...(log.accountSummary ? { accountSummary: log.accountSummary.slice(0, 240) } : {}),
+      ...(log.mediaSummary ? { mediaSummary: log.mediaSummary.slice(0, 240) } : {}),
+      status: log.status,
+      detail: log.detail.slice(0, 500),
+    },
+    ['createdAt'],
+  );
+}
+
+export async function deleteAllUserDataFromFirestore(
+  idToken: string | undefined,
+  userId: string,
+): Promise<void> {
+  if (!idToken) return;
+  const [accounts, media, posts, hashtags, payments, mcpKeys, mcpLogs] = await Promise.all([
+    fsListCollection<{ id: string }>(idToken, `users/${userId}/accounts`),
+    fsListCollection<StoredMedia>(idToken, `users/${userId}/media`),
+    fsListCollection<{ id: string }>(idToken, `users/${userId}/posts`),
+    fsListCollection<{ id: string }>(idToken, `users/${userId}/hashtags`),
+    fsListCollection<{ id: string }>(idToken, `users/${userId}/payments`),
+    fsListCollection<{ id: string }>(idToken, `users/${userId}/mcpKeys`),
+    fsListCollection<{ id: string }>(idToken, `users/${userId}/mcpLogs`),
+  ]);
+
+  await Promise.all([
+    ...accounts.map((a) => fsDeleteDoc(idToken, `users/${userId}/accounts/${a.id}`)),
+    ...media.map((m) => deleteMediaFromFirestore(idToken, m)),
+    ...posts.map((p) => fsDeleteDoc(idToken, `users/${userId}/posts/${p.id}`)),
+    ...hashtags.map((h) => fsDeleteDoc(idToken, `users/${userId}/hashtags/${h.id}`)),
+    ...payments.map((p) => fsDeleteDoc(idToken, `users/${userId}/payments/${p.id}`)),
+    ...mcpKeys.map((k) => fsDeleteDoc(idToken, `users/${userId}/mcpKeys/${k.id}`)),
+    ...mcpLogs.map((l) => fsDeleteDoc(idToken, `users/${userId}/mcpLogs/${l.id}`)),
+  ]);
+
+  await fsDeleteDoc(idToken, `users/${userId}`);
+}

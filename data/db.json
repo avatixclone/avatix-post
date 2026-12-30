@@ -78,6 +78,26 @@
   "payments": [],
   "auditLogs": [
     {
+      "id": "log_e82ae22babafa886",
+      "action": "lgpd_delete",
+      "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
+      "createdAt": "2026-12-30T03:53:24.487Z"
+    },
+    {
+      "id": "log_5f8afc0a57fa11c7",
+      "userId": "usr_671c40000313b1fb",
+      "action": "account_linked",
+      "detail": "Conta Threads vinculada (OAuth).",
+      "createdAt": "2026-12-30T03:53:24.394Z"
+    },
+    {
+      "id": "log_9676944861a0d7bd",
+      "userId": "usr_671c40000313b1fb",
+      "action": "user_register",
+      "detail": "Novo cadastro na demo gratuita: persist_check_1798602804287@avatix.test",
+      "createdAt": "2026-12-30T03:53:24.383Z"
+    },
+    {
       "id": "log_3c007b90fa39e933",
       "action": "lgpd_delete",
       "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",

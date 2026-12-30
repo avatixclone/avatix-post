@@ -1,11 +1,37 @@
-let memoryToken: string | null = null;
+const LEGACY_TOKEN_STORAGE_KEY = 'avatix_legacy_token';
+
+function readStoredToken(): string | null {
+  try {
+    return typeof window !== 'undefined' ? window.sessionStorage.getItem(LEGACY_TOKEN_STORAGE_KEY) : null;
+  } catch {
+    return null;
+  }
+}
+
+let memoryToken: string | null = readStoredToken();
+let firebaseTokenProvider: (() => Promise<string | null>) | null = null;
+
+export function setFirebaseTokenProvider(provider: (() => Promise<string | null>) | null): void {
+  firebaseTokenProvider = provider;
+}
 
 export function setAuthToken(token: string | null): void {
   memoryToken = token;
+  try {
+    if (typeof window !== 'undefined') {
+      if (token) {
+        window.sessionStorage.setItem(LEGACY_TOKEN_STORAGE_KEY, token);
+      } else {
+        window.sessionStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export function getAuthToken(): string | null {
-  return memoryToken;
+  return memoryToken || readStoredToken();
 }
 
 export async function apiRequest<T>(
@@ -14,9 +40,24 @@ export async function apiRequest<T>(
 ): Promise<T> {
   const headers = new Headers(options.headers);
   headers.set('X-Requested-With', 'AvatixPost');
-  if (memoryToken) {
-    headers.set('Authorization', `Bearer ${memoryToken}`);
+
+  if (!headers.has('Authorization')) {
+    let resolvedToken: string | null = null;
+    if (firebaseTokenProvider) {
+      try {
+        resolvedToken = await firebaseTokenProvider();
+      } catch {
+        resolvedToken = null;
+      }
+    }
+    if (!resolvedToken) {
+      resolvedToken = getAuthToken();
+    }
+    if (resolvedToken) {
+      headers.set('Authorization', `Bearer ${resolvedToken}`);
+    }
   }
+
   if (!(options.body instanceof FormData) && options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }

@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
+import { signInWithPopup } from 'firebase/auth';
 import { X } from 'lucide-react';
+import { auth, googleProvider } from '../firebase';
 import type { DashboardSnapshot } from '../types';
 import { apiRequest, setAuthToken } from '../lib/api';
 import { BrandMark } from './BrandMark';
@@ -28,66 +30,37 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   const handleGoogleLogin = async () => {
     setError('');
+    if (mode === 'register' && !lgpdConsent) {
+      setError('É necessário aceitar os Termos de Uso e a Política de Privacidade (LGPD).');
+      return;
+    }
     setLoading(true);
     try {
-      const oauthRes = await apiRequest<{
-        configured: boolean;
-        url?: string;
-        redirectUri: string;
-        reason?: string;
-      }>('/api/auth/google/url');
-
-      if (!oauthRes.configured || !oauthRes.url) {
+      const credential = await signInWithPopup(auth, googleProvider);
+      const idToken = await credential.user.getIdToken();
+      setAuthToken(null);
+      const snap = await apiRequest<DashboardSnapshot>('/api/dashboard', {
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+        },
+      });
+      onSuccess(snap);
+    } catch (err: unknown) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      if (code === 'auth/unauthorized-domain') {
         setError(
-          oauthRes.reason ||
-            `Login com Google aguarda GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET no servidor (callback: ${oauthRes.redirectUri}). Enquanto isso, entre ou crie conta por e-mail abaixo.`,
+          `Domínio "${window.location.hostname}" não autorizado no Firebase Auth. Adicione-o em Firebase Console → Authentication → Settings → Authorized domains.`,
         );
-        setLoading(false);
-        return;
-      }
-
-      const popup = window.open(oauthRes.url, 'avatix_google_login', 'width=520,height=660');
-      if (!popup) {
+      } else if (code === 'auth/popup-blocked') {
         setError('O navegador bloqueou a janela do Google. Libere pop-ups e tente novamente.');
-        setLoading(false);
-        return;
+      } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setError('Login com Google cancelado.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Erro ao entrar com Google.');
       }
-
-      const cleanup = () => {
-        window.removeEventListener('message', onMessage);
-        window.clearInterval(timer);
-      };
-
-      const onMessage = async (event: MessageEvent) => {
-        if (event.origin !== window.location.origin || event.source !== popup) return;
-        if (event.data?.type === 'OAUTH_LOGIN_SUCCESS') {
-          cleanup();
-          if (typeof event.data?.token === 'string' && event.data.token) {
-            setAuthToken(event.data.token);
-          }
-          try {
-            const snap = await apiRequest<DashboardSnapshot>('/api/dashboard');
-            onSuccess(snap);
-          } catch (err) {
-            setError(err instanceof Error ? err.message : 'Falha ao carregar conta após login Google.');
-            setLoading(false);
-          }
-        } else if (event.data?.type === 'OAUTH_LOGIN_ERROR') {
-          cleanup();
-          setError(String(event.data?.message || 'Falha ao entrar com Google.'));
-          setLoading(false);
-        }
-      };
-
-      window.addEventListener('message', onMessage);
-      const timer = window.setInterval(() => {
-        if (popup.closed) {
-          cleanup();
-          setLoading(false);
-        }
-      }, 600);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erro ao iniciar login com Google.');
       setLoading(false);
     }
   };

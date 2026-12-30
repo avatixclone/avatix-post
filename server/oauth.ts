@@ -10,6 +10,7 @@ interface OAuthStateEntry {
   nonceHash: string;
   codeVerifier: string;
   redirectUri: string;
+  firebaseIdToken?: string;
   expiresAt: number;
 }
 
@@ -107,6 +108,7 @@ export function getProviderEnv(provider: OAuthPurpose): {
 export function buildAuthorizationUrl(params: {
   provider: OAuthPurpose;
   userId: string;
+  firebaseIdToken?: string;
   req?: Request;
 }): { configured: boolean; url?: string; nonce?: string; redirectUri: string; reason?: string } {
   const env = getProviderEnv(params.provider);
@@ -145,6 +147,7 @@ export function buildAuthorizationUrl(params: {
     nonceHash: sha256Hex(nonce),
     codeVerifier: pkce.verifier,
     redirectUri,
+    firebaseIdToken: params.firebaseIdToken,
     expiresAt: now + STATE_TTL_MS,
   });
 

@@ -51,11 +51,19 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
           if (event.origin !== window.location.origin || event.source !== popup) return;
           if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
             window.removeEventListener('message', onMessage);
-            const snap = await apiRequest<DashboardSnapshot>('/api/dashboard');
-            onUpdate(snap);
-            setNotice(`Conta ${PROVIDER_META[provider].name} conectada via OAuth oficial.`);
+            window.clearInterval(timer);
+            try {
+              const snap = await apiRequest<DashboardSnapshot>('/api/dashboard');
+              onUpdate(snap);
+              setNotice(`Conta ${PROVIDER_META[provider].name} conectada via OAuth oficial.`);
+            } catch (err) {
+              setError(
+                err instanceof Error ? err.message : 'Conta autorizada, mas falhou ao atualizar painel.',
+              );
+            }
           } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
             window.removeEventListener('message', onMessage);
+            window.clearInterval(timer);
             setError(String(event.data?.message || 'Falha na autorização OAuth.'));
           }
         };
