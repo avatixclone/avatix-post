@@ -618,6 +618,9 @@ export async function executeMcpTool(params: {
             networkName: meta.name,
             handle: a.handle,
             displayName: a.displayName,
+            accountType: a.accountType || null,
+            externalId: a.externalId || null,
+            avatarUrl: a.avatarUrl || null,
             status: a.status,
             mode: a.mode,
             dailyLimitTotal: meta.rateLimitPerDay,
@@ -1195,9 +1198,16 @@ export async function executeMcpTool(params: {
             accounts: p.accountIds.map((aid) => {
               const acc = accMap.get(aid);
               return acc
-                ? { id: acc.id, provider: acc.provider, handle: acc.handle }
-                : { id: aid, provider: 'unknown', handle: aid };
+                ? {
+                    id: acc.id,
+                    provider: acc.provider,
+                    displayName: acc.displayName,
+                    handle: acc.handle,
+                    accountType: acc.accountType || null,
+                  }
+                : { id: aid, provider: 'unknown', displayName: aid, handle: aid, accountType: null };
             }),
+            results: p.results,
             media: med
               ? { id: med.id, filename: med.filename, thumbUrl: `/api/media/${med.id}/thumb` }
               : null,
@@ -1342,7 +1352,7 @@ export async function executeMcpTool(params: {
       const mediaMap = new Map(db.media.filter((m) => m.userId === user.id).map((m) => [m.id, m]));
 
       const published = db.posts
-        .filter((p) => p.userId === user.id && p.status === 'published')
+        .filter((p) => p.userId === user.id && (p.status === 'published' || p.status === 'partial'))
         .filter((p) => !accountFilter || p.accountIds.includes(accountFilter))
         .sort(
           (a, b) =>
@@ -1357,24 +1367,30 @@ export async function executeMcpTool(params: {
           );
           return {
             postId: p.id,
-            publishedAt: p.publishedAt,
+            status: p.status,
+            publishedAt: p.publishedAt || null,
             publishedAtSaoPaulo: p.publishedAt ? formatSaoPauloIso(p.publishedAt) : null,
             caption: p.baseCaption,
             thumbUrl: med ? `/api/media/${med.id}/thumb` : null,
             originalDeletedConfirmed: Boolean(med?.originalDeletedAt && !hasOriginal),
             originalDeletedAt: med?.originalDeletedAt || null,
             accounts: p.results.map((r) => ({
+              accountId: r.accountId,
               provider: r.provider,
+              displayName: r.displayName || r.handle,
               handle: r.handle,
+              accountType: r.accountType || null,
               mode: r.mode,
               status: r.status,
-              publicUrl: r.publicUrl,
+              externalPostId: r.externalPostId || null,
+              publicUrl: r.publicUrl || null,
+              error: r.error || null,
               metrics: r.metrics || null,
             })),
           };
         });
 
-      logEntry('success', `Consultou histórico (${published.length} post(s) publicado(s)).`);
+      logEntry('success', `Consultou histórico (${published.length} post(s)).`);
       return { isError: false, payload: { total: published.length, items: published } };
     }
 
@@ -1393,7 +1409,7 @@ export async function executeMcpTool(params: {
         return { isError: true, payload: { error: 'Post não encontrado.' } };
       }
 
-      const updated = publishPostById(post.id, { force: true });
+      const updated = await publishPostById(post.id, { force: true });
       if (!updated) {
         logEntry('error', 'Falha interna ao tentar publicar.');
         return { isError: true, payload: { error: 'Falha ao executar publicação.' } };
@@ -1406,6 +1422,22 @@ export async function executeMcpTool(params: {
           payload: {
             error: updated.lastError,
             status: updated.status,
+            results: updated.results,
+            originalPreserved: true,
+          },
+        };
+      }
+
+      if (updated.status === 'partial') {
+        logEntry('success', `Publicação parcial no post ${updated.id} via MCP; original preservado.`);
+        return {
+          isError: false,
+          payload: {
+            postId: updated.id,
+            status: updated.status,
+            message: updated.lastError,
+            results: updated.results,
+            originalDeletedConfirmed: false,
             originalPreserved: true,
           },
         };

@@ -14,6 +14,7 @@ import type {
   PublicPost,
   PublicUser,
   SavedHashtagGroup,
+  SchedulerRunLog,
   SocialProvider,
   StorageSummary,
   UsageBreakdown,
@@ -40,6 +41,12 @@ export interface StoredAccount {
   provider: SocialProvider;
   handle: string;
   displayName: string;
+  externalId?: string;
+  avatarUrl?: string;
+  accountType?: 'personal' | 'page' | 'channel' | 'business';
+  profileFetchError?: string;
+  pageId?: string;
+  encryptedPageAccessToken?: string;
   status: AccountStatus;
   mode: 'demo' | 'oauth';
   encryptedAccessToken: string;
@@ -129,6 +136,16 @@ export interface StoredMcpKey {
   revokedAt?: string;
 }
 
+export interface StoredSchedulerState {
+  lastRunAt?: string;
+  nextRunAt?: string;
+  lastTrigger?: string;
+  lastProcessedCount: number;
+  lastError?: string;
+  lastErrorAt?: string;
+  recentRuns: SchedulerRunLog[];
+}
+
 export interface Database {
   users: StoredUser[];
   plans: Plan[];
@@ -143,6 +160,8 @@ export interface Database {
   auditLogs: AuditLogEntry[];
   adminSetupClaimed: boolean;
   adminPasscodeHash?: string;
+  lastKnownAppUrl?: string;
+  schedulerState?: StoredSchedulerState;
 }
 
 const DEFAULT_PLANS: Plan[] = [
@@ -217,6 +236,10 @@ function createEmptyDb(): Database {
     processedWebhookIds: [],
     auditLogs: [],
     adminSetupClaimed: false,
+    schedulerState: {
+      lastProcessedCount: 0,
+      recentRuns: [],
+    },
   };
 }
 
@@ -236,6 +259,11 @@ export function getDb(): Database {
       if (!Array.isArray(cachedDb.mcpLogs)) cachedDb.mcpLogs = [];
       if (!Array.isArray(cachedDb.auditLogs)) cachedDb.auditLogs = [];
       if (!Array.isArray(cachedDb.processedWebhookIds)) cachedDb.processedWebhookIds = [];
+      if (!cachedDb.schedulerState) {
+        cachedDb.schedulerState = { lastProcessedCount: 0, recentRuns: [] };
+      } else if (!Array.isArray(cachedDb.schedulerState.recentRuns)) {
+        cachedDb.schedulerState.recentRuns = [];
+      }
       let upgradedAdmin = false;
       for (const u of cachedDb.users) {
         if (applyLifetimeAdminPrivileges(u)) upgradedAdmin = true;
@@ -251,6 +279,39 @@ export function getDb(): Database {
   cachedDb = createEmptyDb();
   saveDb();
   return cachedDb;
+}
+
+export function rememberAppBaseUrl(candidateUrl?: string): void {
+  if (!candidateUrl) return;
+  const clean = candidateUrl.trim().replace(/\/+$/, '');
+  if (!clean || clean === 'MY_APP_URL') return;
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== 'https:') return;
+    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') return;
+    const db = getDb();
+    if (db.lastKnownAppUrl !== clean) {
+      db.lastKnownAppUrl = clean;
+      saveDb();
+    }
+  } catch {
+    // ignore invalid URL
+  }
+}
+
+export function resolveRuntimeBaseUrl(explicitBaseUrl?: string): string {
+  if (explicitBaseUrl && explicitBaseUrl.trim() && explicitBaseUrl.trim() !== 'MY_APP_URL') {
+    return explicitBaseUrl.trim().replace(/\/+$/, '');
+  }
+  const envUrl = process.env.APP_URL?.trim();
+  if (envUrl && envUrl !== 'MY_APP_URL') {
+    return envUrl.replace(/\/+$/, '');
+  }
+  const db = getDb();
+  if (db.lastKnownAppUrl && db.lastKnownAppUrl !== 'MY_APP_URL') {
+    return db.lastKnownAppUrl.replace(/\/+$/, '');
+  }
+  return 'https://post.avatix.com.br';
 }
 
 export function saveDb(): void {
@@ -330,6 +391,11 @@ export function toPublicAccount(account: StoredAccount): PublicLinkedAccount {
     provider: account.provider,
     handle: account.handle,
     displayName: account.displayName,
+    externalId: account.externalId,
+    avatarUrl: account.avatarUrl,
+    accountType: account.accountType,
+    profileFetchError: account.profileFetchError,
+    pageId: account.pageId,
     status: account.status,
     mode: account.mode,
     tokenExpiresAt: account.tokenExpiresAt,
@@ -550,7 +616,13 @@ export function computeUsageBreakdown(userId: string): UsageBreakdown {
   for (const p of db.posts) {
     if (p.userId !== userId) continue;
     if (p.status === 'published') publishedCount += 1;
-    if (p.status === 'scheduled' || p.status === 'paused' || p.status === 'draft' || p.status === 'failed') {
+    if (
+      p.status === 'scheduled' ||
+      p.status === 'paused' ||
+      p.status === 'draft' ||
+      p.status === 'failed' ||
+      p.status === 'partial'
+    ) {
       totalScheduledCount += 1;
     }
     const postKey = toMonthKeyInSaoPaulo(p.scheduledAt || p.createdAt);

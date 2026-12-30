@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Bot,
   Calendar,
@@ -63,6 +63,21 @@ export const Workspace: React.FC<WorkspaceProps> = ({
   const [activeTab, setActiveTab] = useState<WorkspaceTabId>(
     initialTab === 'admin' && !allowAdminAccess ? 'upload' : initialTab,
   );
+
+  const hasLiveQueueActivity = Boolean(
+    (dashboard.scheduler?.pendingScheduledCount ?? 0) > 0 ||
+      (dashboard.scheduler?.dueOverdueCount ?? 0) > 0 ||
+      dashboard.posts.some((p) => p.status === 'publishing'),
+  );
+
+  useEffect(() => {
+    if (!hasLiveQueueActivity) return undefined;
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void onRefreshDashboard();
+    }, 18_000);
+    return () => window.clearInterval(timer);
+  }, [hasLiveQueueActivity, onRefreshDashboard]);
 
   return (
     <div className="min-h-screen bg-[#FAFAFA] text-[#1B1429] lg:flex">

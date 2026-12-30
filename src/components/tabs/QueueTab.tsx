@@ -2,16 +2,31 @@ import React, { useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Clock,
   Copy,
   Edit3,
   ExternalLink,
   Pause,
   Play,
+  RefreshCw,
   Send,
   Trash2,
 } from 'lucide-react';
-import { PROVIDER_META, type DashboardSnapshot, type PostStatus, type PublicPost } from '../../types';
-import { apiRequest, formatDateTimePtBr } from '../../lib/api';
+import {
+  PROVIDER_META,
+  type DashboardSnapshot,
+  type PostResult,
+  type PostStatus,
+  type PublicPost,
+} from '../../types';
+import {
+  apiRequest,
+  formatDateTimePtBr,
+  formatTimeOnlyPtBr,
+  fromSaoPauloDateTimeLocal,
+  toSaoPauloDateTimeLocal,
+} from '../../lib/api';
+import { AccountBadge, formatAccountTypeLabel } from '../AccountBadge';
 
 interface QueueTabProps {
   dashboard: DashboardSnapshot;
@@ -24,23 +39,26 @@ const STATUS_LABELS: Record<PostStatus, { label: string; color: string }> = {
   paused: { label: 'Pausado', color: 'text-amber-700' },
   publishing: { label: 'Publicando', color: 'text-[#5B21B6]' },
   published: { label: 'Publicado', color: 'text-[#15803D]' },
+  partial: { label: 'Sucesso parcial', color: 'text-amber-700' },
   failed: { label: 'Erro (preservado)', color: 'text-red-700' },
 };
 
 export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
-  const [filter, setFilter] = useState<'all' | 'scheduled' | 'published' | 'failed'>('all');
+  const [filter, setFilter] = useState<'all' | 'scheduled' | 'published' | 'partial' | 'failed'>('all');
   const [editingPost, setEditingPost] = useState<PublicPost | null>(null);
   const [editCaption, setEditCaption] = useState('');
   const [editNetworkCaptions, setEditNetworkCaptions] = useState<Record<string, string>>({});
   const [editScheduledAt, setEditScheduledAt] = useState('');
   const [editAi, setEditAi] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [retryingKey, setRetryingKey] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
   const filtered = dashboard.posts.filter((p) => {
     if (filter === 'all') return true;
     if (filter === 'scheduled') return p.status === 'scheduled' || p.status === 'paused' || p.status === 'draft';
+    if (filter === 'failed') return p.status === 'failed' || p.status === 'partial';
     return p.status === filter;
   });
 
@@ -48,13 +66,7 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
     setEditingPost(post);
     setEditCaption(post.baseCaption);
     setEditNetworkCaptions({ ...post.networkCaptions });
-    const localIso = new Date(post.scheduledAt);
-    const pad = (n: number) => String(n).padStart(2, '0');
-    setEditScheduledAt(
-      `${localIso.getFullYear()}-${pad(localIso.getMonth() + 1)}-${pad(localIso.getDate())}T${pad(
-        localIso.getHours(),
-      )}:${pad(localIso.getMinutes())}`,
-    );
+    setEditScheduledAt(toSaoPauloDateTimeLocal(post.scheduledAt));
     setEditAi(post.aiGenerated);
   };
 
@@ -69,13 +81,13 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
         body: JSON.stringify({
           baseCaption: editCaption,
           networkCaptions: editNetworkCaptions,
-          scheduledAt: new Date(editScheduledAt).toISOString(),
+          scheduledAt: fromSaoPauloDateTimeLocal(editScheduledAt),
           aiGenerated: editAi,
         }),
       });
       onUpdate(res.dashboard);
       setEditingPost(null);
-      setNotice('Alterações salvas.');
+      setNotice('Alterações salvas (horário de Brasília).');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao atualizar post.');
     } finally {
@@ -148,10 +160,15 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
         setNotice('Erro simulado executado: o post e o arquivo original foram preservados.');
       } else if (res.post.status === 'published') {
         setNotice(
-          'Publicado em modo demonstração! O arquivo original foi excluído automaticamente e só a miniatura permaneceu.',
+          'Todas as redes publicaram! O arquivo original criptografado foi excluído e apenas a miniatura permaneceu.',
+        );
+      } else if (res.post.status === 'partial') {
+        const okCount = res.post.results.filter((r) => r.status === 'published').length;
+        setNotice(
+          `Sucesso parcial (${okCount}/${res.post.results.length} redes publicadas). A mídia original foi preservada para nova tentativa nas redes com erro.`,
         );
       } else {
-        setError(res.post.lastError || 'Falha ao publicar.');
+        setError(res.post.lastError || 'Falha ao publicar nas redes selecionadas.');
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao disparar publicação.');
@@ -160,7 +177,88 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
     }
   };
 
+  const handleRetryNetwork = async (postId: string, accountId?: string) => {
+    setError('');
+    setNotice('');
+    const lockKey = `${postId}:${accountId || 'all'}`;
+    setRetryingKey(lockKey);
+    try {
+      const res = await apiRequest<{ post: PublicPost; dashboard: DashboardSnapshot }>(
+        `/api/posts/${postId}/retry`,
+        {
+          method: 'POST',
+          body: JSON.stringify(accountId ? { accountId } : {}),
+        },
+      );
+      onUpdate(res.dashboard);
+      if (res.post.status === 'published') {
+        setNotice('Rede(s) restante(s) publicada(s)! Agora todas as contas foram concluídas e o arquivo original foi removido.');
+      } else if (res.post.status === 'partial') {
+        const okCount = res.post.results.filter((r) => r.status === 'published').length;
+        setNotice(
+          `Nova tentativa executada sem duplicar redes já publicadas (${okCount}/${res.post.results.length} concluídas). Arquivo original preservado.`,
+        );
+      } else {
+        setError(res.post.lastError || 'A tentativa falhou novamente; arquivo original preservado.');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao tentar novamente.');
+    } finally {
+      setRetryingKey(null);
+    }
+  };
+
+  const handleDiscardOriginal = async (postId: string) => {
+    setError('');
+    setNotice('');
+    setBusyId(postId);
+    try {
+      const res = await apiRequest<{ ok: boolean; dashboard: DashboardSnapshot }>(
+        `/api/posts/${postId}/discard-media`,
+        { method: 'POST' },
+      );
+      onUpdate(res.dashboard);
+      setNotice('Arquivo original descartado manualmente; publicações já concluídas permanecem registradas.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao descartar mídia original.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const accountById = new Map(dashboard.accounts.map((a) => [a.id, a]));
+
+  const buildNetworkRows = (post: PublicPost): PostResult[] => {
+    const byAcc = new Map<string, PostResult>((post.results || []).map((r) => [r.accountId, r]));
+    const rows: PostResult[] = [];
+    for (const accId of post.accountIds) {
+      const existing = byAcc.get(accId);
+      const acc = accountById.get(accId);
+      if (existing) {
+        rows.push({
+          ...existing,
+          displayName: existing.displayName || acc?.displayName,
+          avatarUrl: existing.avatarUrl || acc?.avatarUrl,
+          accountType: existing.accountType || acc?.accountType,
+        });
+      } else if (acc) {
+        rows.push({
+          accountId: acc.id,
+          provider: acc.provider,
+          handle: acc.handle,
+          displayName: acc.displayName,
+          avatarUrl: acc.avatarUrl,
+          accountType: acc.accountType,
+          mode: acc.mode,
+          status: post.status === 'publishing' ? 'publishing' : 'pending',
+        });
+      }
+    }
+    for (const r of post.results || []) {
+      if (!post.accountIds.includes(r.accountId)) rows.push(r);
+    }
+    return rows;
+  };
 
   return (
     <div className="space-y-5">
@@ -168,16 +266,18 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
         <div>
           <h2 className="text-xl font-bold text-[#140B24]">Fila e histórico de publicações</h2>
           <p className="text-sm text-[#584E6E]">
-            Use &ldquo;Publicar teste&rdquo; para validar a exclusão automática ou &ldquo;Simular erro&rdquo; para testar a proteção da fila.
+            Cada rede publica de forma independente: falhas isoladas não bloqueiam outras redes e permitem
+            nova tentativa sem duplicação.
           </p>
         </div>
 
-        <div className="flex items-center gap-1 rounded-xl bg-[#F4F2F8] p-1">
+        <div className="flex flex-wrap items-center gap-1 rounded-xl bg-[#F4F2F8] p-1">
           {[
             { id: 'all', label: 'Todos' },
             { id: 'scheduled', label: 'Agendados' },
             { id: 'published', label: 'Publicados' },
-            { id: 'failed', label: 'Erros' },
+            { id: 'partial', label: 'Parciais' },
+            { id: 'failed', label: 'Erros e parciais' },
           ].map((tab) => (
             <button
               key={tab.id}
@@ -194,6 +294,34 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
           ))}
         </div>
       </div>
+
+      {/* Auto-scheduler telemetry bar */}
+      {dashboard.scheduler && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#D8CEF0] bg-[#F4F2F8] px-4 py-2.5 text-xs text-[#584E6E]">
+          <div className="flex flex-wrap items-center gap-2">
+            <Clock className="h-3.5 w-3.5 text-[#5B21B6]" />
+            <span className="font-semibold text-[#140B24]">Agendador automático (Brasília):</span>
+            <span className="font-mono tabular-nums">
+              próxima execução às {formatTimeOnlyPtBr(dashboard.scheduler.nextRunAt)}
+            </span>
+            <span className="text-[#C9BEE0]" aria-hidden="true">·</span>
+            <span className="font-mono tabular-nums">
+              {dashboard.scheduler.lastRunAt
+                ? `última às ${formatTimeOnlyPtBr(dashboard.scheduler.lastRunAt)}`
+                : 'iniciando'}
+            </span>
+          </div>
+          {dashboard.scheduler.dueOverdueCount > 0 ? (
+            <span className="font-semibold text-amber-800">
+              {dashboard.scheduler.dueOverdueCount} post(s) vencido(s) aguardando disparo
+            </span>
+          ) : (
+            <span className="font-mono text-[#15803D]">
+              {dashboard.scheduler.pendingScheduledCount} agendado(s) na fila
+            </span>
+          )}
+        </div>
+      )}
 
       {notice && (
         <p className="rounded-xl bg-[#F0FDF4] px-4 py-3 text-sm font-medium text-[#15803D]">
@@ -216,8 +344,15 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
       ) : (
         <div className="space-y-4">
           {filtered.map((post) => {
-            const st = STATUS_LABELS[post.status];
+            const st = STATUS_LABELS[post.status] || STATUS_LABELS.scheduled;
             const isBusy = busyId === post.id;
+            const rows = buildNetworkRows(post);
+            const publishedCount = rows.filter((r) => r.status === 'published').length;
+            const failedRows = rows.filter((r) => r.status === 'failed');
+            const overdueMin = Math.floor((Date.now() - Date.parse(post.scheduledAt)) / 60_000);
+            const isOverdueWaiting =
+              (post.status === 'scheduled' || post.status === 'partial') && overdueMin >= 2;
+
             return (
               <article
                 key={post.id}
@@ -242,7 +377,11 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
-                        <span className={st.color}>{st.label}</span>
+                        <span className={st.color}>
+                          {post.status === 'partial'
+                            ? `Sucesso parcial (${publishedCount}/${rows.length})`
+                            : st.label}
+                        </span>
                         <span className="text-[#C9BEE0]" aria-hidden="true">·</span>
                         <span className="font-mono text-[#584E6E] tabular-nums">
                           {formatDateTimePtBr(post.scheduledAt)}
@@ -258,7 +397,9 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
                       {post.media && (
                         <span className="font-mono text-xs text-[#584E6E]">
                           {post.media.hasOriginalFile
-                            ? 'Original criptografado aguardando'
+                            ? post.status === 'partial'
+                              ? 'Original preservado para rede pendente'
+                              : 'Original criptografado aguardando'
                             : 'Original excluído · só miniatura mantida'}
                         </span>
                       )}
@@ -268,19 +409,33 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
                       {post.baseCaption || <em className="text-[#584E6E]">Sem legenda definida</em>}
                     </p>
 
-                    <p className="mt-2 text-xs text-[#584E6E]">
-                      Contas:{' '}
-                      {post.accountIds.length === 0
-                        ? 'Nenhuma vinculada'
-                        : post.accountIds
-                            .map((id) => {
-                              const acc = accountById.get(id);
-                              return acc ? `${PROVIDER_META[acc.provider].shortName} (${acc.handle})` : 'Removida';
-                            })
-                            .join(' · ')}
-                    </p>
+                    {isOverdueWaiting && (
+                      <div className="mt-2.5 flex items-center gap-2 rounded-xl bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900">
+                        <Clock className="h-3.5 w-3.5 shrink-0 text-amber-700" />
+                        <span>
+                          Post vencido há {overdueMin} min — aguardando disparo do agendador automático
+                          {post.nextRetryAt ? ` (próxima tentativa às ${formatTimeOnlyPtBr(post.nextRetryAt)})` : ''}.
+                        </span>
+                      </div>
+                    )}
 
-                    {post.status === 'failed' && post.lastError && (
+                    {post.status === 'partial' && (
+                      <div className="mt-3 flex items-start gap-2 rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                        <div>
+                          <p className="font-semibold">
+                            {publishedCount} de {rows.length} rede(s) publicada(s) com sucesso.
+                          </p>
+                          <p className="mt-0.5">
+                            {post.media?.hasOriginalFile
+                              ? 'A mídia original continua preservada para tentar novamente só a(s) rede(s) com erro, sem duplicar as que já publicaram.'
+                              : 'Mídia original já descartada.'}
+                          </p>
+                        </div>
+                      </div>
+                    )}
+
+                    {post.status === 'failed' && post.lastError && rows.length === 0 && (
                       <div className="mt-3 flex items-start gap-2 rounded-xl bg-red-50 px-3 py-2 text-xs text-red-800">
                         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                         <div>
@@ -290,41 +445,98 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
                       </div>
                     )}
 
-                    {post.status === 'published' && post.results.length > 0 && (
-                      <div className="mt-3 space-y-1.5 border-t border-[#E4DFEE] pt-3">
-                        {post.results.map((r) => (
-                          <div
-                            key={`${post.id}-${r.accountId}`}
-                            className="flex flex-wrap items-center justify-between gap-2 text-xs"
-                          >
-                            <span className="inline-flex items-center gap-1.5 font-semibold text-[#15803D]">
-                              <CheckCircle2 className="h-3.5 w-3.5" />
-                              {PROVIDER_META[r.provider].shortName} ({r.handle})
-                              {r.mode === 'demo' && (
-                                <span className="font-normal text-[#5B21B6]">· demonstração</span>
-                              )}
-                            </span>
-                            <div className="flex flex-wrap items-center gap-3 font-mono text-[#584E6E] tabular-nums">
-                              {r.metrics && (
-                                <span>
-                                  {r.mode === 'demo' ? 'Métricas demo: ' : ''}
-                                  {r.metrics.views} views · {r.metrics.likes} curtidas · {r.metrics.comments} coment.
-                                </span>
-                              )}
-                              {r.publicUrl && (
-                                <a
-                                  href={r.publicUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 font-sans font-semibold text-[#5B21B6] hover:underline"
-                                >
-                                  {r.mode === 'demo' ? 'Comprovante demo' : 'Link público'}
-                                  <ExternalLink className="h-3 w-3" />
-                                </a>
-                              )}
+                    {/* Independent Per-Network Status Rows */}
+                    {rows.length > 0 && (
+                      <div className="mt-3 space-y-2 border-t border-[#E4DFEE] pt-3">
+                        {rows.map((r) => {
+                          const acc = accountById.get(r.accountId);
+                          const displayName = r.displayName || acc?.displayName || r.handle;
+                          const avatarUrl = r.avatarUrl || acc?.avatarUrl;
+                          const accountType = r.accountType || acc?.accountType;
+                          const isRetrying = retryingKey === `${post.id}:${r.accountId}`;
+
+                          return (
+                            <div
+                              key={`${post.id}-${r.accountId}`}
+                              className="flex flex-col gap-2 rounded-xl border border-[#E4DFEE] bg-[#FAFAFA] px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <AccountBadge
+                                  provider={r.provider}
+                                  displayName={displayName}
+                                  handle={r.handle}
+                                  avatarUrl={avatarUrl}
+                                  accountType={accountType}
+                                  mode={r.mode}
+                                  size="sm"
+                                />
+                                {r.status === 'failed' && r.error && (
+                                  <p className="mt-1.5 text-xs text-red-700">
+                                    {r.errorCode ? `[${r.errorCode}] ` : ''}
+                                    {r.error}
+                                  </p>
+                                )}
+                                {r.status === 'published' && r.externalPostId && (
+                                  <p className="mt-1 font-mono text-[11px] text-[#584E6E]">
+                                    ID: {r.externalPostId}
+                                    {r.metrics
+                                      ? ` · ${r.metrics.views} views · ${r.metrics.likes} curtidas`
+                                      : ''}
+                                  </p>
+                                )}
+                              </div>
+
+                              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                                {r.status === 'published' && (
+                                  <>
+                                    <span className="inline-flex items-center gap-1 rounded-lg bg-[#F0FDF4] px-2.5 py-1 text-xs font-semibold text-[#15803D]">
+                                      <CheckCircle2 className="h-3.5 w-3.5" />
+                                      Publicado
+                                    </span>
+                                    {r.publicUrl && (
+                                      <a
+                                        href={r.publicUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-1 rounded-lg border border-[#D8CEF0] bg-white px-2.5 py-1 text-xs font-semibold text-[#5B21B6] hover:bg-[#F4F2F8]"
+                                      >
+                                        {r.mode === 'demo' ? 'Comprovante demo' : 'Abrir post'}
+                                        <ExternalLink className="h-3 w-3" />
+                                      </a>
+                                    )}
+                                  </>
+                                )}
+
+                                {(r.status === 'pending' || r.status === 'publishing') && (
+                                  <span className="inline-flex items-center gap-1 rounded-lg bg-[#F4F2F8] px-2.5 py-1 text-xs font-semibold text-[#5B21B6]">
+                                    <Clock className="h-3.5 w-3.5" />
+                                    {r.status === 'publishing' ? 'Publicando...' : 'Aguardando'}
+                                  </span>
+                                )}
+
+                                {r.status === 'failed' && (
+                                  <>
+                                    <span className="inline-flex items-center gap-1 rounded-lg bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-700">
+                                      <AlertTriangle className="h-3.5 w-3.5" />
+                                      Erro
+                                    </span>
+                                    <button
+                                      type="button"
+                                      disabled={isRetrying || isBusy}
+                                      onClick={() => void handleRetryNetwork(post.id, r.accountId)}
+                                      className="inline-flex min-h-[32px] items-center gap-1 rounded-lg bg-[#5B21B6] px-2.5 text-xs font-semibold text-white hover:bg-[#4C1D95] disabled:opacity-60"
+                                    >
+                                      <RefreshCw
+                                        className={`h-3 w-3 ${isRetrying ? 'animate-spin' : ''}`}
+                                      />
+                                      {isRetrying ? 'Tentando...' : 'Tentar de novo'}
+                                    </button>
+                                  </>
+                                )}
+                              </div>
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
 
@@ -332,40 +544,69 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
                     <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[#E4DFEE] pt-3">
                       {post.status !== 'published' && (
                         <>
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => void handlePublishNow(post, false)}
-                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#A3E635] px-3 text-xs font-bold text-[#140B24] hover:bg-[#84CC16] disabled:opacity-60"
-                          >
-                            <Send className="h-3.5 w-3.5" />
-                            Publicar teste
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => void handlePublishNow(post, true)}
-                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 text-xs font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-60"
-                          >
-                            <AlertTriangle className="h-3.5 w-3.5" />
-                            Simular erro
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => void handleTogglePause(post)}
-                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E4DFEE] px-3 text-xs font-semibold text-[#140B24] hover:bg-[#F4F2F8]"
-                          >
-                            {post.status === 'paused' ? (
-                              <>
-                                <Play className="h-3.5 w-3.5" /> Retomar
-                              </>
-                            ) : (
-                              <>
-                                <Pause className="h-3.5 w-3.5" /> Pausar
-                              </>
-                            )}
-                          </button>
+                          {failedRows.length > 0 ? (
+                            <button
+                              type="button"
+                              disabled={isBusy || Boolean(retryingKey)}
+                              onClick={() => void handleRetryNetwork(post.id)}
+                              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#A3E635] px-3 text-xs font-bold text-[#140B24] hover:bg-[#84CC16] disabled:opacity-60"
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" />
+                              Tentar só redes com erro ({failedRows.length})
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handlePublishNow(post, false)}
+                              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#A3E635] px-3 text-xs font-bold text-[#140B24] hover:bg-[#84CC16] disabled:opacity-60"
+                            >
+                              <Send className="h-3.5 w-3.5" />
+                              Publicar agora
+                            </button>
+                          )}
+
+                          {post.status !== 'partial' && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handlePublishNow(post, true)}
+                              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 text-xs font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-60"
+                            >
+                              <AlertTriangle className="h-3.5 w-3.5" />
+                              Simular erro
+                            </button>
+                          )}
+
+                          {post.status === 'partial' && post.media?.hasOriginalFile && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleDiscardOriginal(post.id)}
+                              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 text-xs font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-60"
+                            >
+                              Descartar mídia original
+                            </button>
+                          )}
+
+                          {post.status !== 'partial' && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleTogglePause(post)}
+                              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E4DFEE] px-3 text-xs font-semibold text-[#140B24] hover:bg-[#F4F2F8]"
+                            >
+                              {post.status === 'paused' ? (
+                                <>
+                                  <Play className="h-3.5 w-3.5" /> Retomar
+                                </>
+                              ) : (
+                                <>
+                                  <Pause className="h-3.5 w-3.5" /> Pausar
+                                </>
+                              )}
+                            </button>
+                          )}
                         </>
                       )}
 
@@ -447,7 +688,8 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
                     return (
                       <div key={id}>
                         <label className="block text-xs font-medium text-[#140B24]">
-                          {PROVIDER_META[acc.provider].shortName} ({acc.handle})
+                          {PROVIDER_META[acc.provider].shortName} · {acc.displayName} ({acc.handle} ·{' '}
+                          {formatAccountTypeLabel(acc.accountType, acc.provider)})
                         </label>
                         <input
                           type="text"

@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import { Calendar as CalendarIcon, ChevronLeft, ChevronRight, Hash, Sparkles } from 'lucide-react';
-import { PROVIDER_META, type DashboardSnapshot } from '../../types';
-import { apiRequest } from '../../lib/api';
+import { AlertTriangle, Calendar as CalendarIcon, ChevronLeft, ChevronRight, Hash, Sparkles } from 'lucide-react';
+import { type DashboardSnapshot } from '../../types';
+import { apiRequest, toSaoPauloDateKey } from '../../lib/api';
+import { AccountBadge } from '../AccountBadge';
 
 interface CalendarTabProps {
   dashboard: DashboardSnapshot;
@@ -21,7 +22,7 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
   const today = new Date();
   const [viewYear, setViewYear] = useState(today.getFullYear());
   const [viewMonth, setViewMonth] = useState(today.getMonth());
-  const [selectedDateStr, setSelectedDateStr] = useState(today.toISOString().slice(0, 10));
+  const [selectedDateStr, setSelectedDateStr] = useState(() => toSaoPauloDateKey(today));
   const [timeStr, setTimeStr] = useState('08:00');
   const [baseCaption, setBaseCaption] = useState('');
   const [aiGenerated, setAiGenerated] = useState(false);
@@ -42,6 +43,13 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
   const unscheduledMedia = pendingMedia.filter((m) => !scheduledMediaIds.has(m.id));
   const mediaToUse = unscheduledMedia.length > 0 ? unscheduledMedia : pendingMedia;
 
+  const selectedAccounts = socialAccounts.filter((a) => selectedAccountIds.includes(a.id));
+  const hasImageSelected = mediaToUse[0]?.mediaType === 'image';
+  const hasYouTubeSelected = selectedAccounts.some((a) => a.provider === 'youtube');
+  const hasLinkedInPageSelected = selectedAccounts.some(
+    (a) => a.provider === 'linkedin' && a.accountType === 'page',
+  );
+
   const daysInMonth = useMemo(() => {
     const firstDay = new Date(viewYear, viewMonth, 1);
     const totalDays = new Date(viewYear, viewMonth + 1, 0).getDate();
@@ -58,7 +66,7 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
   const postsByDay = useMemo(() => {
     const map = new Map<string, number>();
     for (const post of dashboard.posts) {
-      const key = post.scheduledAt.slice(0, 10);
+      const key = toSaoPauloDateKey(post.scheduledAt);
       map.set(key, (map.get(key) ?? 0) + 1);
     }
     return map;
@@ -315,7 +323,7 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
                 </button>
               </div>
             ) : (
-              <div className="mt-2 flex flex-wrap gap-2">
+              <div className="mt-2 grid gap-2 sm:grid-cols-1">
                 {socialAccounts.map((acc) => {
                   const active = selectedAccountIds.includes(acc.id);
                   return (
@@ -323,16 +331,62 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
                       key={acc.id}
                       type="button"
                       onClick={() => toggleAccount(acc.id)}
-                      className={`min-h-[40px] rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      className={`w-full rounded-xl border px-3 py-2 transition-colors ${
                         active
                           ? 'border-[#5B21B6] bg-[#5B21B6] text-white'
                           : 'border-[#E4DFEE] bg-white text-[#140B24] hover:bg-[#F4F2F8]'
                       }`}
                     >
-                      {PROVIDER_META[acc.provider].shortName} · {acc.handle}
+                      <AccountBadge
+                        provider={acc.provider}
+                        displayName={acc.displayName}
+                        handle={acc.handle}
+                        avatarUrl={acc.avatarUrl}
+                        accountType={acc.accountType}
+                        mode={acc.mode}
+                        size="sm"
+                        inverted={active}
+                      />
                     </button>
                   );
                 })}
+              </div>
+            )}
+
+            {hasImageSelected && hasYouTubeSelected && (
+              <div className="mt-2.5 flex items-start gap-2 rounded-xl bg-amber-50 px-3 py-2.5 text-xs text-amber-800">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <div className="space-y-1.5">
+                  <p>
+                    A mídia atual é uma <strong>imagem</strong>: a API do YouTube aceita apenas vídeos
+                    (MP4/MOV/WEBM). Se mantiver o YouTube, ele falhará isoladamente sem afetar as
+                    demais redes, ou envie um vídeo na aba Upload.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedAccountIds((prev) =>
+                        prev.filter(
+                          (id) => socialAccounts.find((a) => a.id === id)?.provider !== 'youtube',
+                        ),
+                      )
+                    }
+                    className="inline-flex min-h-[30px] items-center rounded-lg border border-amber-300 bg-white px-2.5 font-semibold text-amber-900 hover:bg-amber-100"
+                  >
+                    Remover YouTube deste post
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {hasLinkedInPageSelected && (
+              <div className="mt-2 flex items-start gap-2 rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>
+                  Página/empresa do LinkedIn exige aprovação de{' '}
+                  <code>w_organization_social</code>. Se preferir, use seu{' '}
+                  <strong>Perfil pessoal do LinkedIn</strong>; as demais redes continuam normais.
+                </span>
               </div>
             )}
           </div>

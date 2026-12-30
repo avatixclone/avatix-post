@@ -18,10 +18,17 @@ import {
   newId,
   signSessionToken,
   timingSafeEqualString,
+  verifyMediaDownloadToken,
   verifyPassword,
   verifySessionToken,
 } from './server/crypto.ts';
-import { publishPostById, startScheduler } from './server/publisher.ts';
+import {
+  getSchedulerStatusSnapshot,
+  loadDecryptedMediaBuffer,
+  publishPostById,
+  runSchedulerTick,
+  startScheduler,
+} from './server/publisher.ts';
 import {
   MCP_TOOLS,
   generateMcpSecret,
@@ -34,9 +41,12 @@ import {
   consumeOAuthState,
   exchangeCodeForTokens,
   exchangeGoogleLoginCode,
+  getAppBaseUrl,
   getCallbackUrl,
   getProviderEnv,
+  refreshProviderToken,
 } from './server/oauth.ts';
+import { fetchAccountProfile, fetchMetaAuthorizedPages, getCachedSignedMedia } from './server/socialApi.ts';
 import {
   ADMIN_EMAIL,
   APP_TIMEZONE,
@@ -54,6 +64,7 @@ import {
   getUserPlan,
   getUserThumbsDir,
   isLifetimeAdminUser,
+  rememberAppBaseUrl,
   safeResolveInside,
   saveDb,
   toMonthKeyInSaoPaulo,
@@ -331,6 +342,7 @@ function buildDashboardSnapshot(user: StoredUser, req?: Request): DashboardSnaps
     mcpLogs: db.mcpLogs
       .filter((l) => l.userId === user.id)
       .slice(0, 60),
+    scheduler: getSchedulerStatusSnapshot(user.id),
   };
 }
 
@@ -348,7 +360,7 @@ function buildAdminSnapshot(): AdminSnapshot {
         ...toPublicUser(u),
         accountsCount: db.accounts.filter((a) => a.userId === u.id && a.status !== 'revoked').length,
         postsCount: userPosts.length,
-        failedPostsCount: userPosts.filter((p) => p.status === 'failed').length,
+        failedPostsCount: userPosts.filter((p) => p.status === 'failed' || p.status === 'partial').length,
         storageUsedBytes: storage.usedBytes,
       };
     }),
@@ -377,7 +389,7 @@ function buildAdminSnapshot(): AdminSnapshot {
         publishedAt: p.publishedAt,
       })),
     errors: db.posts
-      .filter((p) => p.status === 'failed' && p.lastError)
+      .filter((p) => (p.status === 'failed' || p.status === 'partial') && p.lastError)
       .map((p) => ({
         id: p.id,
         userEmail: userMap.get(p.userId)?.email ?? '—',
@@ -387,6 +399,7 @@ function buildAdminSnapshot(): AdminSnapshot {
         updatedAt: p.updatedAt,
       })),
     auditLogs: db.auditLogs.slice(0, 80),
+    scheduler: getSchedulerStatusSnapshot(),
   };
 }
 
@@ -409,6 +422,7 @@ async function bootstrapServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use((req, res, next) => {
+    rememberAppBaseUrl(getAppBaseUrl(req));
     if (process.env.NODE_ENV === 'production' && (req.secure || req.headers['x-forwarded-proto'] === 'https')) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
@@ -449,7 +463,42 @@ async function bootstrapServer() {
   );
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'avatix-post' });
+    res.json({ ok: true, service: 'avatix-post', scheduler: getSchedulerStatusSnapshot() });
+  });
+
+  const handleSchedulerTickRoute = async (req: AuthedRequest, res: Response) => {
+    const cronSecret = process.env.CRON_SECRET?.trim();
+    const authHeader = String(req.headers.authorization || '');
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const headerSecret = String(req.headers['x-scheduler-secret'] || '').trim();
+    const hasValidCronSecret = Boolean(
+      cronSecret &&
+        ((bearer && timingSafeEqualString(bearer, cronSecret)) ||
+          (headerSecret && timingSafeEqualString(headerSecret, cronSecret))),
+    );
+
+    const extracted = await extractUserAsync(req, false);
+    const isAdminUser = extracted.user?.role === 'admin';
+
+    if (cronSecret && !hasValidCronSecret && !isAdminUser) {
+      res.status(401).json({ error: 'Token do agendador inválido ou sem permissão.' });
+      return;
+    }
+
+    const trigger = isAdminUser ? 'manual_admin' : 'cron_endpoint';
+    const outcome = await runSchedulerTick(trigger);
+    res.json({
+      ok: true,
+      ...outcome,
+      scheduler: getSchedulerStatusSnapshot(),
+    });
+  };
+
+  app.get('/api/scheduler/tick', (req, res) => {
+    void handleSchedulerTickRoute(req as AuthedRequest, res);
+  });
+  app.post('/api/scheduler/tick', (req, res) => {
+    void handleSchedulerTickRoute(req as AuthedRequest, res);
   });
 
   app.get('/api/public/plans', (req, res) => {
@@ -701,10 +750,12 @@ async function bootstrapServer() {
       res.status(400).json({ error: 'Provedor OAuth inválido.' });
       return;
     }
+    const rerequest = req.query.rerequest === '1' || req.query.rerequest === 'true';
     const result = buildAuthorizationUrl({
       provider,
       userId: req.user!.id,
       firebaseIdToken: req.firebaseIdToken,
+      rerequest,
       req,
     });
     if (!result.configured) {
@@ -732,12 +783,21 @@ async function bootstrapServer() {
       'oauth_state_nonce=; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=0',
     );
 
-    const renderHtml = (type: 'OAUTH_AUTH_SUCCESS' | 'OAUTH_AUTH_ERROR', message: string) => {
+    const renderHtml = (
+      type: 'OAUTH_AUTH_SUCCESS' | 'OAUTH_AUTH_ERROR',
+      message: string,
+      extra?: { accountId?: string; provider?: string; metaPagesCount?: number },
+    ) => {
       const safeMsg = message.replace(/[<>&"']/g, '');
+      const payloadJson = JSON.stringify({
+        type,
+        message: safeMsg,
+        ...(extra || {}),
+      });
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.send(`<!doctype html><html lang="pt-BR"><body><script>
         if (window.opener) {
-          window.opener.postMessage({ type: '${type}', message: '${safeMsg}' }, window.location.origin);
+          window.opener.postMessage(${payloadJson}, window.location.origin);
           window.close();
         } else {
           window.location.href = '/';
@@ -773,17 +833,97 @@ async function bootstrapServer() {
         codeVerifier: entry.codeVerifier,
       });
       const db = getDb();
+      const user = db.users.find((u) => u.id === entry.userId);
       const now = new Date();
+      const prof = tokens.profile;
+
+      const existing = db.accounts.find((a) => {
+        if (a.userId !== entry.userId || a.provider !== entry.provider) return false;
+        if (prof.externalId && a.externalId === prof.externalId) return true;
+        if (prof.pageId && a.pageId === prof.pageId) return true;
+        if (!a.externalId && a.handle === `@${entry.provider}_oauth`) return true;
+        if (
+          (entry.provider === 'facebook' || entry.provider === 'instagram') &&
+          (!a.pageId || a.accountType === 'personal' || a.handle === 'Sem Página selecionada' || a.handle.includes('sem vínculo'))
+        ) {
+          return true;
+        }
+        if (entry.provider === 'linkedin' && a.accountType !== 'page') {
+          return true;
+        }
+        return false;
+      });
+
+      if (existing) {
+        existing.handle = prof.handle;
+        existing.displayName = prof.displayName;
+        existing.externalId = prof.externalId;
+        existing.avatarUrl = prof.avatarUrl;
+        existing.accountType = prof.accountType;
+        existing.pageId = prof.pageId;
+        existing.profileFetchError = prof.profileFetchError;
+        existing.status = 'active';
+        existing.mode = 'oauth';
+        existing.encryptedAccessToken = encryptString(tokens.accessToken);
+        existing.encryptedRefreshToken = encryptString(tokens.refreshToken);
+        existing.encryptedPageAccessToken = prof.pageAccessToken
+          ? encryptString(prof.pageAccessToken)
+          : undefined;
+        existing.tokenExpiresAt = new Date(now.getTime() + tokens.expiresInSec * 1000).toISOString();
+        existing.lastCheckedAt = now.toISOString();
+
+        await persistAccountToFirestore(entry.firebaseIdToken, existing, false);
+        addAuditLog(
+          'account_oauth',
+          `Conta ${PROVIDER_META[entry.provider].shortName} (${existing.displayName}) atualizada via OAuth.`,
+          entry.userId,
+        );
+        saveDb();
+        renderHtml(
+          'OAUTH_AUTH_SUCCESS',
+          `Conta ${existing.displayName} reconectada com sucesso. Esta janela será fechada.`,
+          {
+            accountId: existing.id,
+            provider: entry.provider,
+            metaPagesCount: prof.availablePagesCount,
+          },
+        );
+        return;
+      }
+
+      if (user && entry.provider !== 'google_drive') {
+        const plan = getUserPlan(user);
+        const activeSocialCount = db.accounts.filter(
+          (a) => a.userId === user.id && a.provider !== 'google_drive' && a.status !== 'revoked',
+        ).length;
+        if (activeSocialCount >= plan.maxAccounts) {
+          res.status(403);
+          renderHtml(
+            'OAUTH_AUTH_ERROR',
+            `Seu plano ${plan.name} permite até ${plan.maxAccounts} conta(s) vinculada(s). Faça upgrade ou desvincule uma conta antiga.`,
+          );
+          return;
+        }
+      }
+
       const account: StoredAccount = {
         id: newId('acc'),
         userId: entry.userId,
         provider: entry.provider,
-        handle: tokens.handle,
-        displayName: `${PROVIDER_META[entry.provider].shortName} (${tokens.handle})`,
+        handle: prof.handle,
+        displayName: prof.displayName,
+        externalId: prof.externalId,
+        avatarUrl: prof.avatarUrl,
+        accountType: prof.accountType,
+        pageId: prof.pageId,
+        profileFetchError: prof.profileFetchError,
         status: 'active',
         mode: 'oauth',
         encryptedAccessToken: encryptString(tokens.accessToken),
         encryptedRefreshToken: encryptString(tokens.refreshToken),
+        encryptedPageAccessToken: prof.pageAccessToken
+          ? encryptString(prof.pageAccessToken)
+          : undefined,
         tokenExpiresAt: new Date(now.getTime() + tokens.expiresInSec * 1000).toISOString(),
         rateLimitRemaining: PROVIDER_META[entry.provider].rateLimitPerDay,
         lastCheckedAt: now.toISOString(),
@@ -791,9 +931,21 @@ async function bootstrapServer() {
       };
       await persistAccountToFirestore(entry.firebaseIdToken, account, true);
       db.accounts.push(account);
-      addAuditLog('account_oauth', `Conta ${PROVIDER_META[entry.provider].shortName} conectada via OAuth oficial.`, entry.userId);
+      addAuditLog(
+        'account_oauth',
+        `Conta ${PROVIDER_META[entry.provider].shortName} (${account.displayName}) conectada via OAuth oficial.`,
+        entry.userId,
+      );
       saveDb();
-      renderHtml('OAUTH_AUTH_SUCCESS', 'Conta conectada com sucesso. Esta janela será fechada.');
+      renderHtml(
+        'OAUTH_AUTH_SUCCESS',
+        `Conta ${account.displayName} conectada com sucesso. Esta janela será fechada.`,
+        {
+          accountId: account.id,
+          provider: entry.provider,
+          metaPagesCount: prof.availablePagesCount,
+        },
+      );
     } catch (err) {
       res.status(400);
       renderHtml('OAUTH_AUTH_ERROR', err instanceof Error ? err.message : 'Falha na troca OAuth.');
@@ -829,7 +981,6 @@ async function bootstrapServer() {
       return;
     }
 
-    const oauthInfo = getOauthStatus()[provider];
     const cleanHandle = handleRaw
       ? handleRaw.startsWith('@')
         ? handleRaw
@@ -846,7 +997,7 @@ async function bootstrapServer() {
       handle: cleanHandle,
       displayName: displayName || `${PROVIDER_META[provider].shortName} de ${user.name}`,
       status: 'active',
-      mode: oauthInfo.configured ? 'oauth' : 'demo',
+      mode: 'demo',
       encryptedAccessToken: encryptString(`avatix_token_${provider}_${newId()}`),
       encryptedRefreshToken: encryptString(`avatix_refresh_${provider}_${newId()}`),
       tokenExpiresAt: expiresAt,
@@ -875,6 +1026,301 @@ async function bootstrapServer() {
     res.status(201).json({ account: toPublicAccount(account), dashboard: buildDashboardSnapshot(user, req) });
   });
 
+  const refreshSingleAccount = async (account: StoredAccount, firebaseIdToken?: string) => {
+    const now = new Date();
+    if (account.mode === 'demo') {
+      account.tokenExpiresAt = new Date(now.getTime() + 60 * 24 * 60 * 60 * 1000).toISOString();
+      account.status = 'active';
+      account.lastCheckedAt = now.toISOString();
+      await persistAccountToFirestore(firebaseIdToken, account, false);
+      return { refreshedProfile: false };
+    }
+
+    let currentAccess = '';
+    let currentRefresh = '';
+    try {
+      const { decryptString } = await import('./server/crypto.ts');
+      currentAccess = decryptString(account.encryptedAccessToken);
+      currentRefresh = decryptString(account.encryptedRefreshToken);
+    } catch {
+      account.status = 'expired';
+      account.profileFetchError = 'Não foi possível descriptografar o token armazenado. Reconecte via OAuth.';
+      account.lastCheckedAt = now.toISOString();
+      await persistAccountToFirestore(firebaseIdToken, account, false);
+      return { refreshedProfile: false };
+    }
+
+    const expiresMs = new Date(account.tokenExpiresAt).getTime();
+    let activeAccess = currentAccess;
+    const refreshed = await refreshProviderToken({
+      provider: account.provider,
+      refreshToken: currentRefresh,
+      currentAccessToken: currentAccess,
+    });
+    if (refreshed) {
+      activeAccess = refreshed.accessToken;
+      account.encryptedAccessToken = encryptString(refreshed.accessToken);
+      account.encryptedRefreshToken = encryptString(refreshed.refreshToken);
+      account.tokenExpiresAt = new Date(now.getTime() + refreshed.expiresInSec * 1000).toISOString();
+      account.status = 'active';
+    } else if (!Number.isNaN(expiresMs) && expiresMs <= now.getTime()) {
+      account.status = 'expired';
+    } else {
+      account.status = 'active';
+    }
+
+    const prof = await fetchAccountProfile(account.provider, activeAccess, {
+      preferredPageId: account.pageId,
+    });
+    if (!prof.profileFetchError) {
+      account.handle = prof.handle;
+      account.displayName = prof.displayName;
+      account.externalId = prof.externalId;
+      account.avatarUrl = prof.avatarUrl;
+      account.accountType = prof.accountType;
+      account.pageId = prof.pageId;
+      account.profileFetchError = undefined;
+      if (prof.pageAccessToken) {
+        account.encryptedPageAccessToken = encryptString(prof.pageAccessToken);
+      }
+    } else {
+      // Clean up legacy invalid identities (e.g. LinkedIn email handle, FB user ID stored on Instagram/Facebook)
+      if (account.provider === 'instagram') {
+        account.externalId = prof.externalId;
+        account.pageId = prof.pageId;
+        account.handle = prof.handle;
+        if (prof.displayName && prof.displayName !== 'Instagram Profissional') {
+          account.displayName = prof.displayName;
+        }
+        if (prof.avatarUrl) account.avatarUrl = prof.avatarUrl;
+      } else if (account.provider === 'facebook') {
+        account.pageId = undefined;
+        account.externalId = undefined;
+        account.accountType = 'personal';
+        account.handle = prof.handle;
+        if (prof.displayName && prof.displayName !== 'Página do Facebook') {
+          account.displayName = prof.displayName;
+        }
+        if (prof.avatarUrl) account.avatarUrl = prof.avatarUrl;
+      } else if (account.provider === 'linkedin') {
+        if (account.handle.includes('@') || account.handle.endsWith('_oauth')) {
+          account.handle = prof.handle;
+        }
+        if (prof.displayName && prof.displayName !== 'LinkedIn') {
+          account.displayName = prof.displayName;
+        }
+        if (prof.avatarUrl) account.avatarUrl = prof.avatarUrl;
+      } else if (account.provider === 'google_drive') {
+        account.handle = prof.handle;
+        account.displayName = prof.displayName;
+      } else {
+        if (prof.externalId && !account.externalId) account.externalId = prof.externalId;
+        if (prof.avatarUrl && !account.avatarUrl) account.avatarUrl = prof.avatarUrl;
+        if (prof.accountType && !account.accountType) account.accountType = prof.accountType;
+        if (
+          (account.handle.endsWith('_oauth') || account.handle === '@youtube_canal' || account.handle === '@linkedin_perfil') &&
+          prof.displayName
+        ) {
+          account.displayName = prof.displayName;
+          account.handle = prof.handle;
+        }
+      }
+      account.profileFetchError = prof.profileFetchError;
+    }
+
+    account.lastCheckedAt = now.toISOString();
+    await persistAccountToFirestore(firebaseIdToken, account, false);
+    return { refreshedProfile: !prof.profileFetchError };
+  };
+
+  app.get('/api/accounts/:id/meta-pages', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const account = db.accounts.find((a) => a.id === req.params.id && a.userId === user.id);
+    if (!account) {
+      res.status(404).json({ error: 'Conta vinculada não encontrada.' });
+      return;
+    }
+    if (account.provider !== 'facebook' && account.provider !== 'instagram') {
+      res.status(400).json({ error: 'Listagem de Páginas disponível apenas para Facebook e Instagram.' });
+      return;
+    }
+    if (account.mode !== 'oauth') {
+      res.status(400).json({ error: 'Conecte via OAuth oficial da Meta para listar suas Páginas reais.' });
+      return;
+    }
+
+    let accessToken = '';
+    try {
+      const { decryptString } = await import('./server/crypto.ts');
+      accessToken = decryptString(account.encryptedAccessToken);
+    } catch {
+      res.status(400).json({ error: 'Não foi possível ler o token desta conta. Reconecte via OAuth.' });
+      return;
+    }
+
+    const metaResult = await fetchMetaAuthorizedPages(accessToken);
+    res.json({
+      provider: account.provider,
+      currentPageId: account.pageId,
+      currentExternalId: account.externalId,
+      error: metaResult.error,
+      pages: metaResult.pages.map(({ pageAccessToken: _omit, ...publicPage }) => publicPage),
+    });
+  });
+
+  app.post('/api/accounts/:id/select-pages', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const account = db.accounts.find((a) => a.id === req.params.id && a.userId === user.id);
+    if (!account) {
+      res.status(404).json({ error: 'Conta vinculada não encontrada.' });
+      return;
+    }
+    if (account.provider !== 'facebook' && account.provider !== 'instagram') {
+      res.status(400).json({ error: 'Seleção de Páginas disponível apenas para Facebook e Instagram.' });
+      return;
+    }
+    const pageIds = Array.isArray(req.body?.pageIds)
+      ? Array.from(new Set((req.body.pageIds as unknown[]).map((v) => String(v).trim()).filter(Boolean)))
+      : [];
+    if (pageIds.length === 0) {
+      res.status(400).json({ error: 'Selecione ao menos uma Página autorizada.' });
+      return;
+    }
+
+    let accessToken = '';
+    try {
+      const { decryptString } = await import('./server/crypto.ts');
+      accessToken = decryptString(account.encryptedAccessToken);
+    } catch {
+      res.status(400).json({ error: 'Token da conta inválido. Reconecte via OAuth.' });
+      return;
+    }
+
+    const metaResult = await fetchMetaAuthorizedPages(accessToken);
+    const chosenPages = metaResult.pages.filter((p) => pageIds.includes(p.pageId));
+    if (chosenPages.length === 0) {
+      res.status(404).json({
+        error:
+          metaResult.error ||
+          'Nenhuma das Páginas selecionadas foi retornada pela Meta. Use "Reconectar escolhendo Página".',
+      });
+      return;
+    }
+
+    if (account.provider === 'instagram') {
+      const validIgPages = chosenPages.filter((p) => Boolean(p.instagramBusiness?.id));
+      if (validIgPages.length === 0) {
+        res.status(400).json({
+          error:
+            'A(s) Página(s) selecionada(s) não possuem conta Instagram Profissional conectada no Meta Central de Contas.',
+        });
+        return;
+      }
+      chosenPages.splice(0, chosenPages.length, ...validIgPages);
+    }
+
+    const nowIso = new Date().toISOString();
+    const applyPageToAccount = (target: StoredAccount, page: (typeof chosenPages)[number]) => {
+      if (account.provider === 'facebook') {
+        target.displayName = page.pageName;
+        target.handle = page.username ? `@${page.username}` : page.pageName;
+        target.externalId = page.pageId;
+        target.pageId = page.pageId;
+        target.avatarUrl = page.avatarUrl;
+        target.accountType = 'page';
+      } else {
+        const ig = page.instagramBusiness!;
+        target.displayName = (ig.name || ig.username || page.pageName).slice(0, 120);
+        target.handle = ig.username ? `@${ig.username}` : target.displayName;
+        target.externalId = ig.id;
+        target.pageId = page.pageId;
+        target.avatarUrl = ig.avatarUrl || page.avatarUrl;
+        target.accountType = 'business';
+      }
+      target.encryptedPageAccessToken = encryptString(page.pageAccessToken);
+      target.profileFetchError = undefined;
+      target.status = 'active';
+      target.lastCheckedAt = nowIso;
+    };
+
+    const [firstPage, ...extraPages] = chosenPages;
+    applyPageToAccount(account, firstPage);
+    await persistAccountToFirestore(req.firebaseIdToken, account, false);
+
+    let addedCount = 0;
+    const plan = getUserPlan(user);
+    for (const extraPage of extraPages) {
+      const alreadyLinked = db.accounts.find(
+        (a) =>
+          a.userId === user.id &&
+          a.provider === account.provider &&
+          a.status !== 'revoked' &&
+          (a.pageId === extraPage.pageId ||
+            (account.provider === 'instagram' && a.externalId === extraPage.instagramBusiness?.id)),
+      );
+      if (alreadyLinked) {
+        applyPageToAccount(alreadyLinked, extraPage);
+        await persistAccountToFirestore(req.firebaseIdToken, alreadyLinked, false);
+        continue;
+      }
+
+      const activeSocialCount = db.accounts.filter(
+        (a) => a.userId === user.id && a.provider !== 'google_drive' && a.status !== 'revoked',
+      ).length;
+      if (activeSocialCount >= plan.maxAccounts) {
+        break;
+      }
+
+      const newAcc: StoredAccount = {
+        id: newId('acc'),
+        userId: user.id,
+        provider: account.provider,
+        handle: '',
+        displayName: '',
+        status: 'active',
+        mode: 'oauth',
+        encryptedAccessToken: account.encryptedAccessToken,
+        encryptedRefreshToken: account.encryptedRefreshToken,
+        tokenExpiresAt: account.tokenExpiresAt,
+        rateLimitRemaining: PROVIDER_META[account.provider].rateLimitPerDay,
+        lastCheckedAt: nowIso,
+        createdAt: nowIso,
+      };
+      applyPageToAccount(newAcc, extraPage);
+      await persistAccountToFirestore(req.firebaseIdToken, newAcc, true);
+      db.accounts.push(newAcc);
+      addedCount += 1;
+    }
+
+    addAuditLog(
+      'meta_pages_selected',
+      `Página(s) Meta configurada(s) em ${PROVIDER_META[account.provider].shortName}: ${chosenPages.map((p) => p.pageName).join(', ')}.`,
+      user.id,
+    );
+    saveDb();
+    res.json({ updated: 1, added: addedCount, dashboard: buildDashboardSnapshot(user, req) });
+  });
+
+  app.post('/api/accounts/refresh-all', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const accounts = db.accounts.filter((a) => a.userId === user.id && a.status !== 'revoked');
+    let updatedProfiles = 0;
+    for (const acc of accounts) {
+      const outcome = await refreshSingleAccount(acc, req.firebaseIdToken);
+      if (outcome.refreshedProfile) updatedProfiles += 1;
+    }
+    addAuditLog(
+      'account_refreshed',
+      `Atualização em lote executada (${accounts.length} conta(s), ${updatedProfiles} perfil(is) oficial(is) sincronizado(s)).`,
+      user.id,
+    );
+    saveDb();
+    res.json({ updatedProfiles, dashboard: buildDashboardSnapshot(user, req) });
+  });
+
   app.post('/api/accounts/:id/refresh', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
@@ -883,14 +1329,18 @@ async function bootstrapServer() {
       res.status(404).json({ error: 'Conta vinculada não encontrada.' });
       return;
     }
-    account.encryptedAccessToken = encryptString(`avatix_renewed_${account.provider}_${newId()}`);
-    account.tokenExpiresAt = new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString();
-    account.status = 'active';
-    account.lastCheckedAt = new Date().toISOString();
-    await persistAccountToFirestore(req.firebaseIdToken, account, false);
-    addAuditLog('account_refreshed', `Token renovado automaticamente para ${PROVIDER_META[account.provider].shortName}.`, user.id);
+    const outcome = await refreshSingleAccount(account, req.firebaseIdToken);
+    addAuditLog(
+      'account_refreshed',
+      `Conta ${PROVIDER_META[account.provider].shortName} (${account.displayName}) atualizada.`,
+      user.id,
+    );
     saveDb();
-    res.json({ account: toPublicAccount(account), dashboard: buildDashboardSnapshot(user, req) });
+    res.json({
+      account: toPublicAccount(account),
+      refreshedProfile: outcome.refreshedProfile,
+      dashboard: buildDashboardSnapshot(user, req),
+    });
   });
 
   app.post('/api/accounts/:id/simulate-expiry', requireAuth, async (req: AuthedRequest, res) => {
@@ -1204,6 +1654,40 @@ async function bootstrapServer() {
     res.status(404).end();
   });
 
+  // Temporary HMAC-signed public media endpoint required by Instagram & Threads Graph APIs
+  app.get('/api/media/public/:id', async (req, res) => {
+    const mediaId = String(req.params.id || '');
+    const exp = String(req.query.exp || '');
+    const sig = String(req.query.sig || '');
+    const db = getDb();
+    const media = db.media.find((m) => m.id === mediaId);
+    if (!media || media.originalDeletedAt) {
+      res.status(404).end();
+      return;
+    }
+    if (!verifyMediaDownloadToken(media.id, media.userId, exp, sig)) {
+      res.status(403).end();
+      return;
+    }
+
+    const cached = getCachedSignedMedia(media.id);
+    if (cached) {
+      res.setHeader('Content-Type', cached.mimeType || media.mimeType || 'application/octet-stream');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(cached.buffer);
+      return;
+    }
+
+    const buffer = await loadDecryptedMediaBuffer(media);
+    if (!buffer) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', media.mimeType || 'application/octet-stream');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(buffer);
+  });
+
   app.post('/api/media/reorder', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const orderedIds = Array.isArray(req.body?.orderedIds) ? (req.body.orderedIds as string[]) : [];
@@ -1438,6 +1922,26 @@ async function bootstrapServer() {
     res.status(201).json({ dashboard: buildDashboardSnapshot(user, req) });
   });
 
+  const persistPublishOutcome = async (
+    updated: StoredPost,
+    user: StoredUser,
+    firebaseIdToken?: string,
+  ) => {
+    const db = getDb();
+    await persistPostToFirestore(firebaseIdToken, updated, false);
+    if (updated.status === 'published') {
+      const media = db.media.find((m) => m.id === updated.mediaId && m.userId === user.id);
+      if (media) {
+        await cleanupMediaOriginalInFirestore(firebaseIdToken, media);
+      }
+    }
+    for (const accId of updated.accountIds) {
+      const acc = db.accounts.find((a) => a.id === accId && a.userId === user.id);
+      if (acc) await persistAccountToFirestore(firebaseIdToken, acc, false);
+    }
+    saveDb();
+  };
+
   app.post('/api/posts/:id/publish-now', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
@@ -1449,23 +1953,94 @@ async function bootstrapServer() {
     if (typeof req.body?.simulateError === 'boolean') {
       post.simulateError = req.body.simulateError;
       saveDb();
+    } else {
+      post.simulateError = false;
     }
-    const updated = publishPostById(post.id, { force: true });
+    const updated = await publishPostById(post.id, {
+      force: true,
+      baseUrl: getAppBaseUrl(req),
+      firebaseIdToken: req.firebaseIdToken,
+    });
     if (updated) {
-      await persistPostToFirestore(req.firebaseIdToken, updated, false);
-      if (updated.status === 'published') {
-        const media = db.media.find((m) => m.id === updated.mediaId && m.userId === user.id);
-        if (media) {
-          await cleanupMediaOriginalInFirestore(req.firebaseIdToken, media);
-        }
-        for (const accId of updated.accountIds) {
-          const acc = db.accounts.find((a) => a.id === accId && a.userId === user.id);
-          if (acc) await persistAccountToFirestore(req.firebaseIdToken, acc, false);
-        }
-      }
-      saveDb();
+      await persistPublishOutcome(updated, user, req.firebaseIdToken);
     }
-    res.json({ post: updated, dashboard: buildDashboardSnapshot(user, req) });
+    const userMediaMap = new Map(db.media.filter((m) => m.userId === user.id).map((m) => [m.id, m]));
+    res.json({
+      post: updated ? toPublicPost(updated, userMediaMap) : null,
+      dashboard: buildDashboardSnapshot(user, req),
+    });
+  });
+
+  app.post('/api/posts/:id/retry', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const post = db.posts.find((p) => p.id === req.params.id && p.userId === user.id);
+    if (!post) {
+      res.status(404).json({ error: 'Post não encontrado.' });
+      return;
+    }
+    const targetAccountId =
+      typeof req.body?.accountId === 'string' && req.body.accountId.trim()
+        ? req.body.accountId.trim()
+        : undefined;
+    if (targetAccountId && !post.accountIds.includes(targetAccountId)) {
+      res.status(400).json({ error: 'A conta informada não pertence a este post.' });
+      return;
+    }
+    if (typeof req.body?.simulateError === 'boolean') {
+      post.simulateError = req.body.simulateError;
+    } else {
+      post.simulateError = false;
+    }
+    saveDb();
+
+    const updated = await publishPostById(post.id, {
+      force: true,
+      targetAccountId,
+      baseUrl: getAppBaseUrl(req),
+      firebaseIdToken: req.firebaseIdToken,
+    });
+    if (updated) {
+      await persistPublishOutcome(updated, user, req.firebaseIdToken);
+    }
+    const userMediaMap = new Map(db.media.filter((m) => m.userId === user.id).map((m) => [m.id, m]));
+    res.json({
+      post: updated ? toPublicPost(updated, userMediaMap) : null,
+      dashboard: buildDashboardSnapshot(user, req),
+    });
+  });
+
+  app.post('/api/posts/:id/discard-media', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const post = db.posts.find((p) => p.id === req.params.id && p.userId === user.id);
+    if (!post) {
+      res.status(404).json({ error: 'Post não encontrado.' });
+      return;
+    }
+    const media = db.media.find((m) => m.id === post.mediaId && m.userId === user.id);
+    if (media) {
+      if (media.encryptedFilePath) {
+        try {
+          const resolved = safeResolveInside(MEDIA_DIR, media.encryptedFilePath);
+          if (fs.existsSync(resolved)) fs.unlinkSync(resolved);
+        } catch {
+          // ignore
+        }
+        media.encryptedFilePath = undefined;
+      }
+      media.hasOriginalFile = false;
+      media.originalDeletedAt = new Date().toISOString();
+      await cleanupMediaOriginalInFirestore(req.firebaseIdToken, media);
+    }
+    post.nextRetryAt = undefined;
+    post.updatedAt = new Date().toISOString();
+    if (post.status !== 'published') {
+      await persistPostToFirestore(req.firebaseIdToken, post, false);
+    }
+    addAuditLog('media_discarded', `Arquivo original do post ${post.id} descartado manualmente após confirmação.`, user.id);
+    saveDb();
+    res.json({ ok: true, dashboard: buildDashboardSnapshot(user, req) });
   });
 
   app.delete('/api/posts/:id', requireAuth, async (req: AuthedRequest, res) => {

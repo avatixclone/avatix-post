@@ -78,6 +78,61 @@
   "payments": [],
   "auditLogs": [
     {
+      "id": "log_33bcec8cf9e7aac4",
+      "action": "lgpd_delete",
+      "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
+      "createdAt": "2026-12-30T11:53:38.920Z"
+    },
+    {
+      "id": "log_42b52662202c0de2",
+      "userId": "usr_df271d217a6c1632",
+      "action": "post_published",
+      "detail": "Post post_e14c57aa03d3f01e publicado em todas as 1 conta(s) (modo demonstração). Mídia original removida.",
+      "createdAt": "2026-12-30T11:53:38.802Z"
+    },
+    {
+      "id": "log_cada406e821439ea",
+      "userId": "usr_df271d217a6c1632",
+      "action": "post_error",
+      "detail": "Post post_e14c57aa03d3f01e manteve arquivo original após erro (tentativa 1, America/Sao_Paulo).",
+      "createdAt": "2026-12-30T11:53:38.788Z"
+    },
+    {
+      "id": "log_1aeae13cca7bbd60",
+      "userId": "usr_df271d217a6c1632",
+      "action": "batch_schedule",
+      "detail": "1 post(s) agendado(s) em lote.",
+      "createdAt": "2026-12-30T11:53:38.777Z"
+    },
+    {
+      "id": "log_d730401bc3b2a9fa",
+      "userId": "usr_df271d217a6c1632",
+      "action": "media_upload",
+      "detail": "1 arquivo(s) salvo(s) com criptografia AES-256-GCM.",
+      "createdAt": "2026-12-30T11:53:38.751Z"
+    },
+    {
+      "id": "log_8c3fd0a0923d0f9c",
+      "userId": "usr_df271d217a6c1632",
+      "action": "account_refreshed",
+      "detail": "Conta Instagram (Instagram de Cliente E2E) atualizada.",
+      "createdAt": "2026-12-30T11:53:38.728Z"
+    },
+    {
+      "id": "log_b6c3fd1daa4052ed",
+      "userId": "usr_df271d217a6c1632",
+      "action": "account_linked",
+      "detail": "Conta Instagram vinculada (modo demonstração).",
+      "createdAt": "2026-12-30T11:53:38.709Z"
+    },
+    {
+      "id": "log_9067ca7c5dde9b9c",
+      "userId": "usr_df271d217a6c1632",
+      "action": "user_register",
+      "detail": "Novo cadastro na demo gratuita: e2e_1798631618553@avatix.local",
+      "createdAt": "2026-12-30T11:53:38.667Z"
+    },
+    {
       "id": "log_84ef027142ce0c53",
       "action": "lgpd_delete",
       "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
@@ -425,5 +480,49 @@
   "adminSetupClaimed": false,
   "processedWebhookIds": [],
   "mcpKeys": [],
-  "mcpLogs": []
+  "mcpLogs": [],
+  "schedulerState": {
+    "lastProcessedCount": 0,
+    "recentRuns": [
+      {
+        "ranAt": "2026-12-30T12:33:00.449Z",
+        "trigger": "cron_endpoint",
+        "dueCount": 0,
+        "processedCount": 0,
+        "succeededCount": 0,
+        "partialCount": 0,
+        "failedCount": 0
+      },
+      {
+        "ranAt": "2026-12-30T12:32:32.094Z",
+        "trigger": "cron_endpoint",
+        "dueCount": 0,
+        "processedCount": 0,
+        "succeededCount": 0,
+        "partialCount": 0,
+        "failedCount": 0
+      },
+      {
+        "ranAt": "2026-12-30T12:31:03.670Z",
+        "trigger": "cron_endpoint",
+        "dueCount": 0,
+        "processedCount": 0,
+        "succeededCount": 0,
+        "partialCount": 0,
+        "failedCount": 0
+      },
+      {
+        "ranAt": "2026-12-30T12:30:33.792Z",
+        "trigger": "startup_recovery",
+        "dueCount": 0,
+        "processedCount": 0,
+        "succeededCount": 0,
+        "partialCount": 0,
+        "failedCount": 0
+      }
+    ],
+    "nextRunAt": "2026-12-30T12:33:15.449Z",
+    "lastRunAt": "2026-12-30T12:33:00.449Z",
+    "lastTrigger": "cron_endpoint"
+  }
 }

@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { McpAuditLogEntry } from '../src/types.ts';
 import { hashPassword, newId } from './crypto.ts';
 import type { VerifiedFirebaseUser } from './firebaseAuth.ts';
@@ -13,8 +15,11 @@ import {
 } from './firestoreRest.ts';
 import {
   ADMIN_EMAIL,
+  MEDIA_DIR,
   applyLifetimeAdminPrivileges,
   getDb,
+  getUserMediaDir,
+  safeResolveInside,
   saveDb,
   type StoredAccount,
   type StoredHashtag,
@@ -90,6 +95,14 @@ function buildAccountDocPayload(account: StoredAccount): Record<string, unknown>
     provider: account.provider,
     handle: account.handle.slice(0, 100),
     displayName: account.displayName.slice(0, 120),
+    ...(account.externalId ? { externalId: account.externalId.slice(0, 160) } : {}),
+    ...(account.avatarUrl ? { avatarUrl: account.avatarUrl.slice(0, 1024) } : {}),
+    ...(account.accountType ? { accountType: account.accountType } : {}),
+    ...(account.profileFetchError ? { profileFetchError: account.profileFetchError.slice(0, 500) } : {}),
+    ...(account.pageId ? { pageId: account.pageId.slice(0, 160) } : {}),
+    ...(account.encryptedPageAccessToken
+      ? { encryptedPageAccessToken: account.encryptedPageAccessToken.slice(0, 8192) }
+      : {}),
     status: account.status,
     mode: account.mode,
     encryptedAccessToken: account.encryptedAccessToken,
@@ -266,18 +279,42 @@ export async function ensureAndHydrateUserFromFirestore(
     });
   }
 
-  // Replace this user's working slice with authoritative Firestore records
+  // Reconcile local state vs Firestore so background scheduler progress & media cleanup are NEVER overwritten by stale Firestore docs!
+  const localAccountsMap = new Map(db.accounts.filter((a) => a.userId === uid).map((a) => [a.id, a]));
+  const localMediaMap = new Map(db.media.filter((m) => m.userId === uid).map((m) => [m.id, m]));
+  const localPostsMap = new Map(db.posts.filter((p) => p.userId === uid).map((p) => [p.id, p]));
+
   db.users = db.users.filter((u) => u.id !== uid);
   db.users.push(storedUser);
 
-  db.accounts = db.accounts.filter((a) => a.userId !== uid).concat(accounts);
+  const accountsToSyncBack: StoredAccount[] = [];
+  const reconciledAccounts: StoredAccount[] = [];
+  const seenAccountIds = new Set<string>();
+  for (const fsAcc of accounts) {
+    seenAccountIds.add(fsAcc.id);
+    const localAcc = localAccountsMap.get(fsAcc.id);
+    const localCheckedMs = localAcc ? Date.parse(localAcc.lastCheckedAt || '') || 0 : 0;
+    const fsCheckedMs = Date.parse(fsAcc.lastCheckedAt || '') || 0;
+    if (localAcc && localCheckedMs > fsCheckedMs) {
+      reconciledAccounts.push(localAcc);
+      accountsToSyncBack.push(localAcc);
+    } else {
+      reconciledAccounts.push(fsAcc);
+    }
+  }
+  for (const localAcc of localAccountsMap.values()) {
+    if (!seenAccountIds.has(localAcc.id)) {
+      reconciledAccounts.push(localAcc);
+    }
+  }
+  db.accounts = db.accounts.filter((a) => a.userId !== uid).concat(reconciledAccounts);
 
-  const existingLocalMedia = new Map(
-    db.media.filter((m) => m.userId === uid).map((m) => [m.id, m]),
-  );
+  const mediaToCleanupInFs: StoredMedia[] = [];
+  const mediaToCacheLocally: StoredMedia[] = [];
   const hydratedMedia: StoredMedia[] = mediaDocs.map((m) => {
-    const prev = existingLocalMedia.get(m.id);
-    return {
+    const prev = localMediaMap.get(m.id);
+    const localCleaned = Boolean(prev && prev.originalDeletedAt && !prev.hasOriginalFile);
+    const item: StoredMedia = {
       id: m.id,
       userId: m.userId,
       filename: m.filename,
@@ -288,12 +325,12 @@ export async function ensureAndHydrateUserFromFirestore(
       source: m.source,
       driveFileId: m.driveFileId,
       deleteFromDriveOnPublish: m.deleteFromDriveOnPublish,
-      encryptedFilePath: prev?.encryptedFilePath,
-      storageObjectPath: m.storageObjectPath,
-      storageMode: m.storageMode,
-      chunkCount: m.chunkCount,
-      hasOriginalFile: m.hasOriginalFile,
-      originalDeletedAt: m.originalDeletedAt,
+      encryptedFilePath: localCleaned ? undefined : prev?.encryptedFilePath,
+      storageObjectPath: localCleaned ? undefined : m.storageObjectPath,
+      storageMode: localCleaned ? 'none' : m.storageMode,
+      chunkCount: localCleaned ? 0 : m.chunkCount,
+      hasOriginalFile: localCleaned ? false : m.hasOriginalFile,
+      originalDeletedAt: localCleaned ? prev?.originalDeletedAt : m.originalDeletedAt,
       thumbPath: prev?.thumbPath || `${uid}/${m.id}.jpg`,
       thumbDataUrl: m.thumbDataUrl,
       width: m.width,
@@ -304,9 +341,57 @@ export async function ensureAndHydrateUserFromFirestore(
       orderIndex: m.orderIndex,
       createdAt: m.createdAt,
     };
+    if (localCleaned && m.hasOriginalFile) {
+      mediaToCleanupInFs.push(item);
+    } else if (item.hasOriginalFile && !item.originalDeletedAt) {
+      let hasDiskFile = false;
+      if (item.encryptedFilePath) {
+        try {
+          hasDiskFile = fs.existsSync(safeResolveInside(MEDIA_DIR, item.encryptedFilePath));
+        } catch {
+          hasDiskFile = false;
+        }
+      }
+      if (!hasDiskFile && (item.storageMode === 'gcs' || item.storageMode === 'firestore_chunks')) {
+        mediaToCacheLocally.push(item);
+      }
+    }
+    return item;
   });
   db.media = db.media.filter((m) => m.userId !== uid).concat(hydratedMedia);
-  db.posts = db.posts.filter((p) => p.userId !== uid).concat(posts);
+
+  const postsToSyncBack: Array<{ post: StoredPost; isNew: boolean }> = [];
+  const reconciledPosts: StoredPost[] = [];
+  const seenPostIds = new Set<string>();
+  for (const fsPost of posts) {
+    seenPostIds.add(fsPost.id);
+    const localPost = localPostsMap.get(fsPost.id);
+    if (localPost) {
+      const localPublishedCount = (localPost.results || []).filter((r) => r.status === 'published').length;
+      const fsPublishedCount = (fsPost.results || []).filter((r) => r.status === 'published').length;
+      const localUpdatedMs = Date.parse(localPost.updatedAt || '') || 0;
+      const fsUpdatedMs = Date.parse(fsPost.updatedAt || '') || 0;
+      const localIsFresher =
+        localPublishedCount > fsPublishedCount ||
+        (localPost.status === 'published' && fsPost.status !== 'published') ||
+        (localUpdatedMs > fsUpdatedMs && (localPost.results?.length || 0) >= (fsPost.results?.length || 0));
+
+      if (localIsFresher) {
+        reconciledPosts.push(localPost);
+        postsToSyncBack.push({ post: localPost, isNew: false });
+        continue;
+      }
+    }
+    reconciledPosts.push(fsPost);
+  }
+  for (const localPost of localPostsMap.values()) {
+    if (!seenPostIds.has(localPost.id)) {
+      reconciledPosts.push(localPost);
+      postsToSyncBack.push({ post: localPost, isNew: true });
+    }
+  }
+  db.posts = db.posts.filter((p) => p.userId !== uid).concat(reconciledPosts);
+
   db.hashtags = db.hashtags
     .filter((h) => h.userId !== uid)
     .concat(hashtags.map(({ id, userId, name, tags }) => ({ id, userId, name, tags })));
@@ -318,6 +403,39 @@ export async function ensureAndHydrateUserFromFirestore(
     .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
   saveDb();
+
+  // Persist reconciled scheduler state back to Firestore and cache pending scheduled originals locally
+  for (const item of postsToSyncBack) {
+    void persistPostToFirestore(idToken, item.post, item.isNew).catch(() => undefined);
+  }
+  for (const acc of accountsToSyncBack) {
+    void persistAccountToFirestore(idToken, acc, false).catch(() => undefined);
+  }
+  for (const m of mediaToCleanupInFs) {
+    void cleanupMediaOriginalInFirestore(idToken, m).catch(() => undefined);
+  }
+  if (mediaToCacheLocally.length > 0) {
+    void (async () => {
+      const userMediaDir = getUserMediaDir(uid);
+      let updatedAny = false;
+      for (const m of mediaToCacheLocally) {
+        try {
+          const encBuf = await loadEncryptedMediaFromCloud(idToken, m);
+          if (encBuf && encBuf.length > 0) {
+            const rel = path.join(uid, `${m.id}.enc`);
+            fs.mkdirSync(userMediaDir, { recursive: true });
+            fs.writeFileSync(safeResolveInside(MEDIA_DIR, rel), encBuf);
+            m.encryptedFilePath = rel;
+            updatedAny = true;
+          }
+        } catch {
+          // ignore transient cache warm error
+        }
+      }
+      if (updatedAny) saveDb();
+    })();
+  }
+
   return storedUser;
 }
 
@@ -345,6 +463,14 @@ export async function persistAccountToFirestore(
     await fsUpdateDoc(idToken, path, {
       handle: account.handle.slice(0, 100),
       displayName: account.displayName.slice(0, 120),
+      externalId: account.externalId ? account.externalId.slice(0, 160) : '',
+      ...(account.avatarUrl ? { avatarUrl: account.avatarUrl.slice(0, 1024) } : {}),
+      ...(account.accountType ? { accountType: account.accountType } : {}),
+      profileFetchError: account.profileFetchError ? account.profileFetchError.slice(0, 500) : '',
+      pageId: account.pageId ? account.pageId.slice(0, 160) : '',
+      ...(account.encryptedPageAccessToken
+        ? { encryptedPageAccessToken: account.encryptedPageAccessToken.slice(0, 8192) }
+        : {}),
       status: account.status,
       mode: account.mode,
       encryptedAccessToken: account.encryptedAccessToken,
@@ -515,8 +641,8 @@ export async function persistPostToFirestore(
       accountIds: (post.accountIds || []).slice(0, 25),
       hashtags: (post.hashtags || []).slice(0, 50),
       retryCount: post.retryCount ?? 0,
-      ...(post.nextRetryAt ? { nextRetryAt: post.nextRetryAt } : {}),
-      ...(post.lastError ? { lastError: post.lastError.slice(0, 500) } : {}),
+      nextRetryAt: post.nextRetryAt || '',
+      lastError: post.lastError ? post.lastError.slice(0, 500) : '',
       ...(post.publishedAt ? { publishedAt: post.publishedAt } : {}),
       results: (post.results || []).slice(0, 25),
     });

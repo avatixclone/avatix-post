@@ -111,8 +111,9 @@ service cloud.firestore {
           'rateLimitRemaining', 'lastCheckedAt', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'id', 'userId', 'provider', 'handle', 'displayName', 'status', 'mode',
-          'encryptedAccessToken', 'encryptedRefreshToken', 'tokenExpiresAt',
+          'id', 'userId', 'provider', 'handle', 'displayName', 'externalId', 'avatarUrl',
+          'accountType', 'profileFetchError', 'pageId', 'encryptedPageAccessToken',
+          'status', 'mode', 'encryptedAccessToken', 'encryptedRefreshToken', 'tokenExpiresAt',
           'rateLimitRemaining', 'lastCheckedAt', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
@@ -122,6 +123,12 @@ service cloud.firestore {
         && data.provider in ['instagram', 'facebook', 'threads', 'tiktok', 'youtube', 'linkedin', 'google_drive']
         && isStr(data.handle, 1, 100)
         && isStr(data.displayName, 1, 120)
+        && isOptStr(data, 'externalId', 160)
+        && isOptStr(data, 'avatarUrl', 1024)
+        && (!('accountType' in data) || data.accountType in ['personal', 'page', 'channel', 'business'])
+        && isOptStr(data, 'profileFetchError', 500)
+        && isOptStr(data, 'pageId', 160)
+        && isOptStr(data, 'encryptedPageAccessToken', 8192)
         && data.status in ['active', 'expiring_soon', 'expired', 'revoked']
         && data.mode in ['demo', 'oauth']
         && isStr(data.encryptedAccessToken, 1, 8192)
@@ -205,7 +212,7 @@ service cloud.firestore {
         && isValidId(data.userId)
         && data.userId == userId
         && isValidId(data.mediaId)
-        && data.status in ['draft', 'scheduled', 'paused', 'publishing', 'published', 'failed']
+        && data.status in ['draft', 'scheduled', 'paused', 'publishing', 'partial', 'published', 'failed']
         && isStr(data.scheduledAt, 1, 64)
         && isStr(data.baseCaption, 0, 4000)
         && data.networkCaptions is map
@@ -404,9 +411,10 @@ service cloud.firestore {
                   'tokenExpiresAt', 'rateLimitRemaining', 'lastCheckedAt', 'updatedAt'
                 ])
                 || incoming().diff(existing()).affectedKeys().hasOnly([
-                  'handle', 'displayName', 'status', 'mode', 'encryptedAccessToken',
-                  'encryptedRefreshToken', 'tokenExpiresAt', 'rateLimitRemaining',
-                  'lastCheckedAt', 'updatedAt'
+                  'handle', 'displayName', 'externalId', 'avatarUrl', 'accountType',
+                  'profileFetchError', 'pageId', 'encryptedPageAccessToken', 'status',
+                  'mode', 'encryptedAccessToken', 'encryptedRefreshToken', 'tokenExpiresAt',
+                  'rateLimitRemaining', 'lastCheckedAt', 'updatedAt'
                 ])
               )
             )

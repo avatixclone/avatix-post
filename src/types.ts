@@ -9,11 +9,14 @@ export type SocialProvider =
 
 export type AccountStatus = 'active' | 'expiring_soon' | 'expired' | 'revoked';
 
+export type AccountType = 'personal' | 'page' | 'channel' | 'business';
+
 export type PostStatus =
   | 'draft'
   | 'scheduled'
   | 'paused'
   | 'publishing'
+  | 'partial'
   | 'published'
   | 'failed';
 
@@ -47,6 +50,11 @@ export interface PublicLinkedAccount {
   provider: SocialProvider;
   handle: string;
   displayName: string;
+  externalId?: string;
+  avatarUrl?: string;
+  accountType?: AccountType;
+  profileFetchError?: string;
+  pageId?: string;
   status: AccountStatus;
   mode: 'demo' | 'oauth';
   tokenExpiresAt: string;
@@ -83,14 +91,23 @@ export interface PublicMediaItem {
   createdAt: string;
 }
 
+export type PostJobStatus = 'pending' | 'publishing' | 'published' | 'failed';
+
 export interface PostResult {
   accountId: string;
   provider: SocialProvider;
   handle: string;
-  status: 'published' | 'failed';
+  displayName?: string;
+  avatarUrl?: string;
+  accountType?: AccountType;
+  status: PostJobStatus;
   mode?: 'demo' | 'oauth';
   publicUrl?: string;
+  externalPostId?: string;
+  idempotencyKey?: string;
+  errorCode?: string;
   error?: string;
+  attemptedAt?: string;
   metrics?: {
     views: number;
     likes: number;
@@ -186,6 +203,44 @@ export interface McpAuditLogEntry {
   createdAt: string;
 }
 
+export interface SchedulerRunLog {
+  ranAt: string;
+  trigger: 'startup_recovery' | 'interval' | 'cron_endpoint' | 'manual_admin';
+  dueCount: number;
+  processedCount: number;
+  succeededCount: number;
+  partialCount: number;
+  failedCount: number;
+  error?: string;
+}
+
+export interface SchedulerStatusSnapshot {
+  isRunning: boolean;
+  intervalSec: number;
+  lastRunAt?: string;
+  nextRunAt: string;
+  lastTrigger?: string;
+  lastProcessedCount: number;
+  lastError?: string;
+  lastErrorAt?: string;
+  dueOverdueCount: number;
+  pendingScheduledCount: number;
+  recentRuns?: SchedulerRunLog[];
+}
+
+export interface MetaAuthorizedPageInfo {
+  pageId: string;
+  pageName: string;
+  username?: string;
+  avatarUrl?: string;
+  instagramBusiness?: {
+    id: string;
+    username?: string;
+    name?: string;
+    avatarUrl?: string;
+  };
+}
+
 export interface DashboardSnapshot {
   user: PublicUser;
   plan: Plan;
@@ -206,6 +261,7 @@ export interface DashboardSnapshot {
   mcpEndpointUrl: string;
   mcpKeys: PublicMcpKey[];
   mcpLogs: McpAuditLogEntry[];
+  scheduler: SchedulerStatusSnapshot;
 }
 
 export interface AdminSnapshot {
@@ -244,6 +300,7 @@ export interface AdminSnapshot {
     detail: string;
     createdAt: string;
   }>;
+  scheduler: SchedulerStatusSnapshot;
 }
 
 export const PROVIDER_META: Record<

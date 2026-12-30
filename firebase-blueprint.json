@@ -151,6 +151,31 @@
           "minLength": 1,
           "maxLength": 120
         },
+        "externalId": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "avatarUrl": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "accountType": {
+          "type": "string",
+          "enum": ["personal", "page", "channel", "business"],
+          "maxLength": 24
+        },
+        "profileFetchError": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "pageId": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "encryptedPageAccessToken": {
+          "type": "string",
+          "maxLength": 8192
+        },
         "status": {
           "type": "string",
           "enum": ["active", "expiring_soon", "expired", "revoked"],
@@ -389,7 +414,7 @@
         },
         "status": {
           "type": "string",
-          "enum": ["draft", "scheduled", "paused", "publishing", "published", "failed"],
+          "enum": ["draft", "scheduled", "paused", "publishing", "partial", "published", "failed"],
           "maxLength": 24
         },
         "scheduledAt": {

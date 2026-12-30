@@ -1,7 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { Lock, Save } from 'lucide-react';
+import { Activity, Lock, Play, Save } from 'lucide-react';
 import type { AdminSnapshot, DashboardSnapshot, Plan } from '../../types';
-import { apiRequest, formatBytes, formatCurrencyBRL, formatDateTimePtBr, setAuthToken } from '../../lib/api';
+import {
+  apiRequest,
+  formatBytes,
+  formatCurrencyBRL,
+  formatDateTimePtBr,
+  formatTimeOnlyPtBr,
+  setAuthToken,
+} from '../../lib/api';
 
 interface AdminTabProps {
   dashboard: DashboardSnapshot;
@@ -16,6 +23,7 @@ export const AdminTab: React.FC<AdminTabProps> = ({ dashboard, onRefreshDashboar
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
+  const [runningTick, setRunningTick] = useState(false);
 
   const loadAdmin = async () => {
     setLoading(true);
@@ -96,6 +104,27 @@ export const AdminTab: React.FC<AdminTabProps> = ({ dashboard, onRefreshDashboar
     }
   };
 
+  const handleRunSchedulerNow = async () => {
+    setError('');
+    setNotice('');
+    setRunningTick(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        processedCount: number;
+        scheduler: AdminSnapshot['scheduler'];
+      }>('/api/scheduler/tick', { method: 'POST' });
+      await Promise.all([loadAdmin(), onRefreshDashboard()]);
+      setNotice(
+        `Ciclo do agendador executado: ${res.processedCount} post(s) vencido(s) processado(s).`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao executar agendador.');
+    } finally {
+      setRunningTick(false);
+    }
+  };
+
   if (loading) {
     return <p className="py-8 text-sm text-[#584E6E]">Carregando painel administrativo...</p>;
   }
@@ -162,6 +191,89 @@ export const AdminTab: React.FC<AdminTabProps> = ({ dashboard, onRefreshDashboar
           {error}
         </p>
       )}
+
+      {/* Scheduler Status */}
+      <section className="rounded-2xl border border-[#D8CEF0] bg-white p-5 sm:p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <Activity className="h-5 w-5 text-[#5B21B6]" />
+            <h3 className="text-lg font-bold text-[#140B24]">Status do Agendador Automático</h3>
+          </div>
+          <button
+            type="button"
+            disabled={runningTick}
+            onClick={() => void handleRunSchedulerNow()}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#A3E635] px-4 text-xs font-bold text-[#140B24] hover:bg-[#84CC16] disabled:opacity-60"
+          >
+            <Play className="h-3.5 w-3.5" />
+            {runningTick ? 'Executando...' : 'Executar agendador agora'}
+          </button>
+        </div>
+
+        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="rounded-xl bg-[#F4F2F8] p-3">
+            <p className="text-xs font-semibold text-[#584E6E]">Última execução</p>
+            <p className="mt-1 font-mono text-sm font-bold text-[#140B24] tabular-nums">
+              {adminData.scheduler.lastRunAt
+                ? formatDateTimePtBr(adminData.scheduler.lastRunAt)
+                : 'Aguardando ciclo'}
+            </p>
+            <p className="mt-0.5 text-[11px] text-[#584E6E]">
+              Gatilho: {adminData.scheduler.lastTrigger || '—'} · Intervalo: {adminData.scheduler.intervalSec}s
+            </p>
+          </div>
+          <div className="rounded-xl bg-[#F4F2F8] p-3">
+            <p className="text-xs font-semibold text-[#584E6E]">Próxima execução</p>
+            <p className="mt-1 font-mono text-sm font-bold text-[#5B21B6] tabular-nums">
+              {formatTimeOnlyPtBr(adminData.scheduler.nextRunAt)}
+            </p>
+            <p className="mt-0.5 text-[11px] text-[#584E6E]">
+              {adminData.scheduler.isRunning ? 'Executando agora' : 'Pronto / Em vigília'}
+            </p>
+          </div>
+          <div className="rounded-xl bg-[#F4F2F8] p-3">
+            <p className="text-xs font-semibold text-[#584E6E]">Vencidos aguardando</p>
+            <p
+              className={`mt-1 font-mono text-sm font-bold tabular-nums ${
+                adminData.scheduler.dueOverdueCount > 0 ? 'text-amber-700' : 'text-[#15803D]'
+              }`}
+            >
+              {adminData.scheduler.dueOverdueCount} post(s)
+            </p>
+            <p className="mt-0.5 text-[11px] text-[#584E6E]">
+              Total futuros: {adminData.scheduler.pendingScheduledCount}
+            </p>
+          </div>
+          <div className="rounded-xl bg-[#F4F2F8] p-3">
+            <p className="text-xs font-semibold text-[#584E6E]">Último erro do agendador</p>
+            <p className="mt-1 truncate text-xs font-semibold text-[#140B24]">
+              {adminData.scheduler.lastError || 'Nenhum erro registrado'}
+            </p>
+            <p className="mt-0.5 text-[11px] text-[#584E6E]">
+              Processados no último ciclo: {adminData.scheduler.lastProcessedCount}
+            </p>
+          </div>
+        </div>
+
+        {adminData.scheduler.recentRuns && adminData.scheduler.recentRuns.length > 0 && (
+          <div className="mt-4 border-t border-[#E4DFEE] pt-3">
+            <p className="text-xs font-semibold text-[#584E6E]">Últimos ciclos executados</p>
+            <div className="mt-2 grid gap-1.5 text-xs sm:grid-cols-2 lg:grid-cols-3">
+              {adminData.scheduler.recentRuns.slice(0, 6).map((run, idx) => (
+                <div
+                  key={`${run.ranAt}-${idx}`}
+                  className="rounded-lg border border-[#E4DFEE] bg-[#FAFAFA] px-3 py-2 font-mono text-[11px] text-[#584E6E] tabular-nums"
+                >
+                  <span className="font-bold text-[#140B24]">{formatTimeOnlyPtBr(run.ranAt)}</span> ·{' '}
+                  {run.trigger} · vencidos:{run.dueCount} · ok:{run.succeededCount}
+                  {run.partialCount > 0 ? ` · parc:${run.partialCount}` : ''}
+                  {run.failedCount > 0 ? ` · err:${run.failedCount}` : ''}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
 
       {/* Editable Plans */}
       <section className="rounded-2xl border border-[#E4DFEE] bg-white p-5 sm:p-6">

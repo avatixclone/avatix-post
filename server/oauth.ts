@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { Request } from 'express';
 import type { SocialProvider } from '../src/types.ts';
+import { fetchAccountProfile, type FetchedAccountProfile } from './socialApi.ts';
 
 export type OAuthPurpose = SocialProvider | 'google_login';
 
@@ -109,6 +110,7 @@ export function buildAuthorizationUrl(params: {
   provider: OAuthPurpose;
   userId: string;
   firebaseIdToken?: string;
+  rerequest?: boolean;
   req?: Request;
 }): { configured: boolean; url?: string; nonce?: string; redirectUri: string; reason?: string } {
   const env = getProviderEnv(params.provider);
@@ -163,6 +165,7 @@ export function buildAuthorizationUrl(params: {
       response_type: 'code',
       scope,
       state,
+      ...(params.rerequest ? { auth_type: 'rerequest' } : {}),
     });
     url = `https://www.facebook.com/v21.0/dialog/oauth?${qs.toString()}`;
   } else if (params.provider === 'threads') {
@@ -302,11 +305,20 @@ export async function exchangeCodeForTokens(params: {
   code: string;
   redirectUri: string;
   codeVerifier: string;
-}): Promise<{ accessToken: string; refreshToken: string; expiresInSec: number; handle: string }> {
+}): Promise<{
+  accessToken: string;
+  refreshToken: string;
+  expiresInSec: number;
+  profile: FetchedAccountProfile;
+}> {
   const env = getProviderEnv(params.provider);
   if (!env.configured) {
     throw new Error('Credenciais OAuth não configuradas.');
   }
+
+  let accessToken = '';
+  let refreshToken = '';
+  let expiresInSec = 60 * 24 * 3600;
 
   if (params.provider === 'instagram' || params.provider === 'facebook') {
     const qs = new URLSearchParams({
@@ -320,15 +332,10 @@ export async function exchangeCodeForTokens(params: {
     if (!res.ok || !data.access_token) {
       throw new Error(data.error?.message || 'Falha ao trocar código Meta.');
     }
-    return {
-      accessToken: data.access_token,
-      refreshToken: data.access_token,
-      expiresInSec: data.expires_in || 60 * 24 * 3600,
-      handle: `@${params.provider}_oauth`,
-    };
-  }
-
-  if (params.provider === 'threads') {
+    accessToken = data.access_token;
+    refreshToken = data.access_token;
+    expiresInSec = data.expires_in || 60 * 24 * 3600;
+  } else if (params.provider === 'threads') {
     const body = new URLSearchParams({
       client_id: env.clientId,
       client_secret: env.clientSecret,
@@ -337,19 +344,14 @@ export async function exchangeCodeForTokens(params: {
       code: params.code,
     });
     const res = await fetch('https://graph.threads.net/oauth/access_token', { method: 'POST', body });
-    const data = (await res.json()) as { access_token?: string; user_id?: string };
+    const data = (await res.json()) as { access_token?: string; user_id?: string; error_message?: string };
     if (!res.ok || !data.access_token) {
-      throw new Error('Falha ao trocar código Threads.');
+      throw new Error(data.error_message || 'Falha ao trocar código Threads.');
     }
-    return {
-      accessToken: data.access_token,
-      refreshToken: data.access_token,
-      expiresInSec: 60 * 24 * 3600,
-      handle: `@threads_${data.user_id || 'conta'}`,
-    };
-  }
-
-  if (params.provider === 'tiktok') {
+    accessToken = data.access_token;
+    refreshToken = data.access_token;
+    expiresInSec = 60 * 24 * 3600;
+  } else if (params.provider === 'tiktok') {
     const body = new URLSearchParams({
       client_key: env.clientId,
       client_secret: env.clientSecret,
@@ -373,15 +375,10 @@ export async function exchangeCodeForTokens(params: {
     if (!res.ok || !data.access_token) {
       throw new Error(data.error_description || data.error || 'Falha ao trocar código TikTok.');
     }
-    return {
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token || data.access_token,
-      expiresInSec: data.expires_in || 86400,
-      handle: `@tiktok_${(data.open_id || '').slice(0, 6) || 'conta'}`,
-    };
-  }
-
-  if (params.provider === 'youtube' || params.provider === 'google_drive') {
+    accessToken = data.access_token;
+    refreshToken = data.refresh_token || data.access_token;
+    expiresInSec = data.expires_in || 86400;
+  } else if (params.provider === 'youtube' || params.provider === 'google_drive') {
     const body = new URLSearchParams({
       client_id: env.clientId,
       client_secret: env.clientSecret,
@@ -399,38 +396,151 @@ export async function exchangeCodeForTokens(params: {
       access_token?: string;
       refresh_token?: string;
       expires_in?: number;
+      error_description?: string;
     };
     if (!res.ok || !data.access_token) {
-      throw new Error('Falha ao trocar código Google.');
+      throw new Error(data.error_description || 'Falha ao trocar código Google.');
     }
-    return {
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token || data.access_token,
-      expiresInSec: data.expires_in || 3600,
-      handle: params.provider === 'youtube' ? '@youtube_canal' : 'Google Drive',
+    accessToken = data.access_token;
+    refreshToken = data.refresh_token || data.access_token;
+    expiresInSec = data.expires_in || 3600;
+  } else {
+    const body = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code: params.code,
+      redirect_uri: params.redirectUri,
+      client_id: env.clientId,
+      client_secret: env.clientSecret,
+    });
+    const res = await fetch('https://www.linkedin.com/oauth/v2/accessToken', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body,
+    });
+    const data = (await res.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      error_description?: string;
     };
+    if (!res.ok || !data.access_token) {
+      throw new Error(data.error_description || 'Falha ao trocar código LinkedIn.');
+    }
+    accessToken = data.access_token;
+    refreshToken = data.refresh_token || data.access_token;
+    expiresInSec = data.expires_in || 60 * 24 * 3600;
   }
 
-  const body = new URLSearchParams({
-    grant_type: 'authorization_code',
-    code: params.code,
-    redirect_uri: params.redirectUri,
-    client_id: env.clientId,
-    client_secret: env.clientSecret,
-  });
-  const res = await fetch('https://www.linkedin.com/oauth/v2/accessToken', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body,
-  });
-  const data = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
-  if (!res.ok || !data.access_token) {
-    throw new Error('Falha ao trocar código LinkedIn.');
+  const profile = await fetchAccountProfile(params.provider, accessToken);
+  return { accessToken, refreshToken, expiresInSec, profile };
+}
+
+export async function refreshProviderToken(params: {
+  provider: SocialProvider;
+  refreshToken: string;
+  currentAccessToken: string;
+}): Promise<{ accessToken: string; refreshToken: string; expiresInSec: number } | null> {
+  const env = getProviderEnv(params.provider);
+  if (!env.configured) return null;
+
+  try {
+    if (params.provider === 'youtube' || params.provider === 'google_drive') {
+      if (!params.refreshToken || params.refreshToken === params.currentAccessToken) return null;
+      const body = new URLSearchParams({
+        client_id: env.clientId,
+        client_secret: env.clientSecret,
+        refresh_token: params.refreshToken,
+        grant_type: 'refresh_token',
+      });
+      const res = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body,
+      });
+      const data = (await res.json()) as { access_token?: string; expires_in?: number };
+      if (!res.ok || !data.access_token) return null;
+      return {
+        accessToken: data.access_token,
+        refreshToken: params.refreshToken,
+        expiresInSec: data.expires_in || 3600,
+      };
+    }
+
+    if (params.provider === 'tiktok') {
+      if (!params.refreshToken || params.refreshToken === params.currentAccessToken) return null;
+      const body = new URLSearchParams({
+        client_key: env.clientId,
+        client_secret: env.clientSecret,
+        grant_type: 'refresh_token',
+        refresh_token: params.refreshToken,
+      });
+      const res = await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body,
+      });
+      const data = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
+      if (!res.ok || !data.access_token) return null;
+      return {
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token || params.refreshToken,
+        expiresInSec: data.expires_in || 86400,
+      };
+    }
+
+    if (params.provider === 'threads') {
+      const qs = new URLSearchParams({
+        grant_type: 'th_refresh_token',
+        access_token: params.currentAccessToken,
+      });
+      const res = await fetch(`https://graph.threads.net/refresh_access_token?${qs.toString()}`);
+      const data = (await res.json()) as { access_token?: string; expires_in?: number };
+      if (!res.ok || !data.access_token) return null;
+      return {
+        accessToken: data.access_token,
+        refreshToken: data.access_token,
+        expiresInSec: data.expires_in || 60 * 24 * 3600,
+      };
+    }
+
+    if (params.provider === 'linkedin') {
+      if (!params.refreshToken || params.refreshToken === params.currentAccessToken) return null;
+      const body = new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: params.refreshToken,
+        client_id: env.clientId,
+        client_secret: env.clientSecret,
+      });
+      const res = await fetch('https://www.linkedin.com/oauth/v2/accessToken', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body,
+      });
+      const data = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
+      if (!res.ok || !data.access_token) return null;
+      return {
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token || params.refreshToken,
+        expiresInSec: data.expires_in || 60 * 24 * 3600,
+      };
+    }
+
+    // Instagram / Facebook long-lived token exchange
+    const qs = new URLSearchParams({
+      grant_type: 'fb_exchange_token',
+      client_id: env.clientId,
+      client_secret: env.clientSecret,
+      fb_exchange_token: params.currentAccessToken,
+    });
+    const res = await fetch(`https://graph.facebook.com/v21.0/oauth/access_token?${qs.toString()}`);
+    const data = (await res.json()) as { access_token?: string; expires_in?: number };
+    if (!res.ok || !data.access_token) return null;
+    return {
+      accessToken: data.access_token,
+      refreshToken: data.access_token,
+      expiresInSec: data.expires_in || 60 * 24 * 3600,
+    };
+  } catch {
+    return null;
   }
-  return {
-    accessToken: data.access_token,
-    refreshToken: data.refresh_token || data.access_token,
-    expiresInSec: data.expires_in || 60 * 24 * 3600,
-    handle: '@linkedin_perfil',
-  };
 }

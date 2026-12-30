@@ -159,3 +159,26 @@ export function hasPersistentKeys(): { session: boolean; encryption: boolean } {
     encryption: Boolean(rawEncryptionSecret),
   };
 }
+
+export function signMediaDownloadToken(mediaId: string, userId: string, ttlSec = 600): { exp: number; sig: string } {
+  const exp = Math.floor(Date.now() / 1000) + ttlSec;
+  const payload = `media:${mediaId}:${userId}:${exp}`;
+  const sig = crypto.createHmac('sha256', SESSION_KEY).update(payload).digest('base64url');
+  return { exp, sig };
+}
+
+export function verifyMediaDownloadToken(
+  mediaId: string,
+  userId: string,
+  expStr: string,
+  sig: string,
+): boolean {
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
+  if (!sig) return false;
+  const expected = crypto
+    .createHmac('sha256', SESSION_KEY)
+    .update(`media:${mediaId}:${userId}:${exp}`)
+    .digest('base64url');
+  return timingSafeEqualString(sig, expected);
+}

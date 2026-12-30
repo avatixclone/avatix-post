@@ -158,7 +158,7 @@ export const PlanTab: React.FC<PlanTabProps> = ({
           <div>
             <p className="text-xs text-[#584E6E]">Contas sociais</p>
             <p className="mt-0.5 font-mono font-bold text-[#140B24] tabular-nums">
-              {dashboard.accounts.filter((a) => a.provider !== 'google_drive').length} /{' '}
+              {dashboard.accounts.filter((a) => a.provider !== 'google_drive' && a.status !== 'revoked').length} /{' '}
               {dashboard.plan.maxAccounts >= 999 ? 'Ilimitado' : dashboard.plan.maxAccounts}
             </p>
           </div>

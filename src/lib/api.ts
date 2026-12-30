@@ -125,6 +125,61 @@ export function formatShortDatePtBr(iso: string): string {
   });
 }
 
+export function formatTimeOnlyPtBr(iso?: string): string {
+  if (!iso) return '—';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '—';
+  return dt.toLocaleTimeString('pt-BR', {
+    timeZone: 'America/Sao_Paulo',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+export function toSaoPauloDateKey(value: string | Date = new Date()): string {
+  const dt = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(dt.getTime())) return new Date().toISOString().slice(0, 10);
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(dt);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value || '01';
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+
+export function toSaoPauloDateTimeLocal(iso: string): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(dt);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value || '00';
+  const hour = get('hour') === '24' ? '00' : get('hour');
+  return `${get('year')}-${get('month')}-${get('day')}T${hour}:${get('minute')}`;
+}
+
+export function fromSaoPauloDateTimeLocal(localValue: string): string {
+  const trimmed = (localValue || '').trim();
+  if (!trimmed) return new Date().toISOString();
+  const hasOffset = /(?:Z|[+-]\d{2}:\d{2})$/.test(trimmed);
+  const normalized = hasOffset
+    ? trimmed
+    : trimmed.length === 16
+      ? `${trimmed}:00-03:00`
+      : `${trimmed}-03:00`;
+  const parsed = new Date(normalized);
+  return Number.isNaN(parsed.getTime()) ? new Date().toISOString() : parsed.toISOString();
+}
+
 export interface MediaInspectResult {
   thumb: string;
   width?: number;
