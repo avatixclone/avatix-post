@@ -169,10 +169,8 @@ export function buildAuthorizationUrl(params: {
       client_key: env.clientId,
       redirect_uri: redirectUri,
       response_type: 'code',
-      scope: 'user.info.basic,video.publish,video.upload',
+      scope: 'user.info.basic,video.upload',
       state,
-      code_challenge: pkce.challenge,
-      code_challenge_method: 'S256',
     });
     url = `https://www.tiktok.com/v2/auth/authorize/?${qs.toString()}`;
   } else if (params.provider === 'google_login') {
@@ -348,7 +346,6 @@ export async function exchangeCodeForTokens(params: {
       code: params.code,
       grant_type: 'authorization_code',
       redirect_uri: params.redirectUri,
-      code_verifier: params.codeVerifier,
     });
     const res = await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
       method: 'POST',

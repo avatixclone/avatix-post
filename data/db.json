@@ -59,6 +59,45 @@
   "payments": [],
   "auditLogs": [
     {
+      "id": "log_3b404c2a1d290911",
+      "action": "lgpd_delete",
+      "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
+      "createdAt": "2026-12-30T02:50:13.820Z"
+    },
+    {
+      "id": "log_6a848d551781da9d",
+      "userId": "usr_169c5e698d2a6fac",
+      "action": "user_register",
+      "detail": "Novo cadastro na demo gratuita: tk_1798599013642@example.com",
+      "createdAt": "2026-12-30T02:50:13.759Z"
+    },
+    {
+      "id": "log_7639877c078d31db",
+      "action": "lgpd_delete",
+      "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
+      "createdAt": "2026-12-30T02:32:47.093Z"
+    },
+    {
+      "id": "log_d5c0d49e2d2c97d8",
+      "userId": "usr_bc47272e95dd81e1",
+      "action": "user_register",
+      "detail": "Novo cadastro na demo gratuita: diag2_1798597966911@example.com",
+      "createdAt": "2026-12-30T02:32:47.040Z"
+    },
+    {
+      "id": "log_ad9228ffd545f227",
+      "action": "lgpd_delete",
+      "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
+      "createdAt": "2026-12-30T02:31:59.530Z"
+    },
+    {
+      "id": "log_490f4a06ee8593ec",
+      "userId": "usr_1b194948e49cbbb7",
+      "action": "user_register",
+      "detail": "Novo cadastro na demo gratuita: diag_1798597919349@example.com",
+      "createdAt": "2026-12-30T02:31:59.477Z"
+    },
+    {
       "id": "log_0dffd6255890f60e",
       "action": "lgpd_delete",
       "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
