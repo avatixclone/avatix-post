@@ -120,34 +120,57 @@ export async function fsGetDoc<T>(idToken: string, docPath: string): Promise<T |
 export async function fsListCollection<T>(
   idToken: string,
   collectionPath: string,
-  pageSize = 200,
+  pageSize = 500,
 ): Promise<T[]> {
   const { baseUrl } = getEndpoints();
   const clean = collectionPath.replace(/^\/+/, '');
-  const out: T[] = [];
-  let pageToken = '';
+  const parts = clean.split('/').filter(Boolean);
+  const collectionId = parts.pop();
+  if (!collectionId) return [];
 
-  for (let page = 0; page < 10; page += 1) {
-    const qs = new URLSearchParams({ pageSize: String(pageSize) });
-    if (pageToken) qs.set('pageToken', pageToken);
-    const res = await fetch(`${baseUrl}/${clean}?${qs.toString()}`, {
-      headers: { Authorization: `Bearer ${idToken}` },
-    });
-    if (res.status === 404) return out;
-    if (!res.ok) {
-      const txt = await res.text().catch(() => '');
-      throw new Error(`Firestore LIST ${clean} falhou (${res.status}): ${txt.slice(0, 200)}`);
-    }
-    const data = (await res.json()) as {
-      documents?: FsDocument[];
-      nextPageToken?: string;
+  const parentPath = parts.join('/');
+  const queryUrl = parentPath ? `${baseUrl}/${parentPath}:runQuery` : `${baseUrl}:runQuery`;
+
+  const structuredQuery: Record<string, unknown> = {
+    from: [{ collectionId }],
+    limit: pageSize,
+  };
+
+  if (parts[0] === 'users' && parts[1]) {
+    structuredQuery.where = {
+      fieldFilter: {
+        field: { fieldPath: 'userId' },
+        op: 'EQUAL',
+        value: { stringValue: parts[1] },
+      },
     };
-    for (const d of data.documents || []) {
-      const parsed = decodeDocument<T>(d);
-      if (parsed) out.push(parsed);
-    }
-    if (!data.nextPageToken) break;
-    pageToken = data.nextPageToken;
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (idToken) {
+    headers.Authorization = `Bearer ${idToken}`;
+  }
+
+  const res = await fetch(queryUrl, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ structuredQuery }),
+  });
+
+  if (res.status === 404) return [];
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`Firestore QUERY ${clean} falhou (${res.status}): ${txt.slice(0, 240)}`);
+  }
+
+  const rows = (await res.json()) as Array<{ document?: FsDocument }>;
+  const out: T[] = [];
+  for (const row of rows) {
+    if (!row.document) continue;
+    const parsed = decodeDocument<T>(row.document);
+    if (parsed) out.push(parsed);
   }
   return out;
 }

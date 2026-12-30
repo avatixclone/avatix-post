@@ -239,8 +239,11 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
       next();
     })
     .catch((err) => {
-      console.error('[Auth/Firestore Sync]', err);
-      res.status(401).json({ error: 'Falha ao validar sessão com o Firestore.' });
+      const detail = err instanceof Error ? err.message : String(err);
+      console.error('[Auth/Firestore Sync]', detail);
+      res.status(500).json({
+        error: `Falha ao sincronizar sessão com o Firestore: ${detail.slice(0, 180)}`,
+      });
     });
 }
 

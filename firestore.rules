@@ -22,8 +22,8 @@ service cloud.firestore {
 
     function isAdmin() {
       return isVerified() && (
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
-        request.auth.token.email == 'comercial@avatix.com.br'
+        request.auth.token.email.lower() == 'comercial@avatix.com.br' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
 
@@ -352,14 +352,14 @@ service cloud.firestore {
             && incoming().role == 'user'
             && incoming().planId == 'free'
             && incoming().subscriptionStatus == 'demo'
-            && incoming().email == request.auth.token.email
+            && incoming().email.lower() == request.auth.token.email.lower()
           )
         );
 
       allow update: if isValidId(userId)
         && isValidUserProfile(incoming(), userId)
         && incoming().id == existing().id
-        && incoming().email == existing().email
+        && incoming().email.lower() == existing().email.lower()
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
@@ -367,10 +367,9 @@ service cloud.firestore {
           || (
             isOwner(userId)
             && incoming().role == existing().role
-            && (
-              (incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']))
-              || (incoming().diff(existing()).affectedKeys().hasOnly(['planId', 'subscriptionStatus', 'cancelAtPeriodEnd', 'accessUntil', 'updatedAt']))
-            )
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'planId', 'subscriptionStatus', 'cancelAtPeriodEnd', 'accessUntil', 'updatedAt'
+            ])
           )
         );
 
