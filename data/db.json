@@ -59,6 +59,19 @@
   "payments": [],
   "auditLogs": [
     {
+      "id": "log_0dffd6255890f60e",
+      "action": "lgpd_delete",
+      "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
+      "createdAt": "2026-12-30T02:20:11.129Z"
+    },
+    {
+      "id": "log_653a1f1041f1627a",
+      "userId": "usr_8df2884fc84730dc",
+      "action": "user_register",
+      "detail": "Novo cadastro na demo gratuita: oauth_test_1798597210977@example.com",
+      "createdAt": "2026-12-30T02:20:11.078Z"
+    },
+    {
       "id": "log_ae839155f73dce87",
       "action": "lgpd_delete",
       "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",

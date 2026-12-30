@@ -199,6 +199,7 @@ export interface DashboardSnapshot {
   payments: PublicPayment[];
   oauthStatus: Record<SocialProvider, { configured: boolean; approvalRequired: boolean }>;
   oauthCallbackUrl: string;
+  tiktokCallbackUrl: string;
   asaasConfigured: boolean;
   asaasEnv: 'sandbox' | 'production';
   monthlyPostCount: number;

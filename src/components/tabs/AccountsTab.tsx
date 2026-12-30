@@ -160,7 +160,10 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
               Contas sociais usadas: {socialCount} / {dashboard.plan.maxAccounts} ({dashboard.plan.name})
             </p>
             <p className="mt-1 font-mono text-[11px] text-[#584E6E]">
-              Callback OAuth oficial: {dashboard.oauthCallbackUrl}
+              Callback OAuth geral: {dashboard.oauthCallbackUrl}
+            </p>
+            <p className="mt-0.5 font-mono text-[11px] text-[#584E6E]">
+              Callback TikTok: {dashboard.tiktokCallbackUrl}
             </p>
           </div>
         </div>

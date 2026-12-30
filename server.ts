@@ -33,7 +33,9 @@ import {
   buildAuthorizationUrl,
   consumeOAuthState,
   exchangeCodeForTokens,
+  exchangeGoogleLoginCode,
   getCallbackUrl,
+  getProviderEnv,
 } from './server/oauth.ts';
 import {
   APP_TIMEZONE,
@@ -202,7 +204,7 @@ function buildFallbackThumbSvg(filename: string, mediaType: 'image' | 'video'): 
   </svg>`;
 }
 
-function buildDashboardSnapshot(user: StoredUser): DashboardSnapshot {
+function buildDashboardSnapshot(user: StoredUser, req?: Request): DashboardSnapshot {
   const db = getDb();
   const plan = getUserPlan(user);
   const userMedia = db.media
@@ -235,7 +237,8 @@ function buildDashboardSnapshot(user: StoredUser): DashboardSnapshot {
       .filter((p) => p.userId === user.id)
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
     oauthStatus: getOauthStatus(),
-    oauthCallbackUrl: getCallbackUrl(),
+    oauthCallbackUrl: getCallbackUrl(undefined, req),
+    tiktokCallbackUrl: getCallbackUrl('tiktok', req),
     asaasConfigured,
     asaasEnv,
     monthlyPostCount: usage.currentMonthCount,
@@ -368,11 +371,14 @@ async function bootstrapServer() {
     res.json({ ok: true, service: 'avatix-post' });
   });
 
-  app.get('/api/public/plans', (_req, res) => {
+  app.get('/api/public/plans', (req, res) => {
     const db = getDb();
     res.json({
       plans: db.plans,
       oauthStatus: getOauthStatus(),
+      googleLoginConfigured: getProviderEnv('google_login').configured,
+      googleLoginCallbackUrl: getCallbackUrl('google_login', req),
+      tiktokCallbackUrl: getCallbackUrl('tiktok', req),
       asaasConfigured: Boolean(process.env.ASAAS_API_KEY?.trim()),
     });
   });
@@ -473,8 +479,134 @@ async function bootstrapServer() {
   });
 
   app.get('/api/dashboard', requireAuth, (req: AuthedRequest, res) => {
-    res.json(buildDashboardSnapshot(req.user!));
+    res.json(buildDashboardSnapshot(req.user!, req));
   });
+
+  app.get('/api/auth/google/url', (req, res) => {
+    const result = buildAuthorizationUrl({ provider: 'google_login', userId: 'google_login', req });
+    if (!result.configured) {
+      res.json({ configured: false, redirectUri: result.redirectUri, reason: result.reason });
+      return;
+    }
+    if (result.nonce) {
+      res.setHeader(
+        'Set-Cookie',
+        `oauth_state_nonce=${encodeURIComponent(result.nonce)}; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=600`,
+      );
+    }
+    res.json({ configured: true, url: result.url, redirectUri: result.redirectUri });
+  });
+
+  const completeGoogleLogin = async (params: {
+    code: string;
+    redirectUri: string;
+    codeVerifier: string;
+    res: Response;
+  }) => {
+    const { code, redirectUri, codeVerifier, res } = params;
+    const renderLoginHtml = (
+      type: 'OAUTH_LOGIN_SUCCESS' | 'OAUTH_LOGIN_ERROR',
+      message: string,
+      token?: string,
+    ) => {
+      const safeMsg = message.replace(/[<>&"']/g, '');
+      const safeToken = token ? token.replace(/[^a-zA-Z0-9._-]/g, '') : '';
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(`<!doctype html><html lang="pt-BR"><body><script>
+        if (window.opener) {
+          window.opener.postMessage({ type: '${type}', message: '${safeMsg}', token: '${safeToken}' }, window.location.origin);
+          window.close();
+        } else {
+          window.location.href = '/';
+        }
+      </script><p style="font-family:sans-serif;padding:24px">${safeMsg}</p></body></html>`);
+    };
+
+    try {
+      const profile = await exchangeGoogleLoginCode({ code, redirectUri, codeVerifier });
+      const db = getDb();
+      let user = db.users.find((u) => u.email === profile.email);
+      const now = new Date().toISOString();
+      if (!user) {
+        user = {
+          id: newId('usr'),
+          name: profile.name,
+          email: profile.email,
+          passwordHash: hashPassword(newId('gpass')),
+          role: profile.email === ADMIN_EMAIL ? 'admin' : 'user',
+          planId: 'free',
+          subscriptionStatus: 'demo',
+          createdAt: now,
+          lgpdConsentAt: now,
+        };
+        db.users.push(user);
+        db.hashtags.push({
+          id: newId('ht'),
+          userId: user.id,
+          name: 'Pequeno negócio BR',
+          tags: '#pequenonegocio #empreendedorismo #novidades #dicas #brasil',
+        });
+        addAuditLog('user_register_google', `Novo cadastro via Google: ${profile.email}`, user.id);
+      } else {
+        addAuditLog('user_login_google', `Login via Google: ${profile.email}`, user.id);
+      }
+      saveDb();
+
+      const token = signSessionToken({ uid: user.id, role: user.role });
+      setSessionCookie(res, token);
+      renderLoginHtml('OAUTH_LOGIN_SUCCESS', 'Login com Google concluído. Esta janela será fechada.', token);
+    } catch (err) {
+      res.status(400);
+      renderLoginHtml('OAUTH_LOGIN_ERROR', err instanceof Error ? err.message : 'Falha ao autenticar com o Google.');
+    }
+  };
+
+  const handleGoogleLoginCallback = async (req: Request, res: Response) => {
+    const state = String(req.query.state || '');
+    const code = String(req.query.code || '');
+    const oauthErr = String(req.query.error_description || req.query.error || '');
+    const cookies = parseCookies(req.headers.cookie);
+    const nonce = cookies.oauth_state_nonce || '';
+
+    res.setHeader(
+      'Set-Cookie',
+      'oauth_state_nonce=; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=0',
+    );
+
+    const renderErr = (msg: string) => {
+      const safeMsg = msg.replace(/[<>&"']/g, '');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(`<!doctype html><html lang="pt-BR"><body><script>
+        if (window.opener) {
+          window.opener.postMessage({ type: 'OAUTH_LOGIN_ERROR', message: '${safeMsg}' }, window.location.origin);
+          window.close();
+        } else {
+          window.location.href = '/';
+        }
+      </script><p style="font-family:sans-serif;padding:24px">${safeMsg}</p></body></html>`);
+    };
+
+    if (oauthErr) {
+      renderErr(`Login com Google cancelado: ${oauthErr}`);
+      return;
+    }
+
+    const entry = consumeOAuthState(state, nonce);
+    if (!entry || entry.provider !== 'google_login' || !code) {
+      renderErr('Estado de login Google inválido ou expirado. Tente novamente.');
+      return;
+    }
+
+    await completeGoogleLogin({
+      code,
+      redirectUri: entry.redirectUri,
+      codeVerifier: entry.codeVerifier,
+      res,
+    });
+  };
+
+  app.get('/api/auth/google/callback', (req, res) => { void handleGoogleLoginCallback(req, res); });
+  app.get('/api/auth/google/callback/', (req, res) => { void handleGoogleLoginCallback(req, res); });
 
   // ---- Real OAuth 2.0 Authorization URL & Popup Callback ----
   app.get('/api/oauth/:provider/url', requireAuth, (req: AuthedRequest, res) => {
@@ -483,7 +615,7 @@ async function bootstrapServer() {
       res.status(400).json({ error: 'Provedor OAuth inválido.' });
       return;
     }
-    const result = buildAuthorizationUrl({ provider, userId: req.user!.id });
+    const result = buildAuthorizationUrl({ provider, userId: req.user!.id, req });
     if (!result.configured) {
       res.json({ mode: 'demo', configured: false, redirectUri: result.redirectUri, reason: result.reason });
       return;
@@ -491,7 +623,7 @@ async function bootstrapServer() {
     if (result.nonce) {
       res.setHeader(
         'Set-Cookie',
-        `oauth_state_nonce=${encodeURIComponent(result.nonce)}; Path=/auth/callback; HttpOnly; Secure; SameSite=None; Max-Age=600`,
+        `oauth_state_nonce=${encodeURIComponent(result.nonce)}; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=600`,
       );
     }
     res.json({ mode: 'oauth', configured: true, url: result.url, redirectUri: result.redirectUri });
@@ -506,7 +638,7 @@ async function bootstrapServer() {
 
     res.setHeader(
       'Set-Cookie',
-      'oauth_state_nonce=; Path=/auth/callback; HttpOnly; Secure; SameSite=None; Max-Age=0',
+      'oauth_state_nonce=; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=0',
     );
 
     const renderHtml = (type: 'OAUTH_AUTH_SUCCESS' | 'OAUTH_AUTH_ERROR', message: string) => {
@@ -529,6 +661,16 @@ async function bootstrapServer() {
     const entry = consumeOAuthState(state, nonce);
     if (!entry || !code) {
       renderHtml('OAUTH_AUTH_ERROR', 'Estado OAuth inválido ou expirado. Tente novamente.');
+      return;
+    }
+
+    if (entry.provider === 'google_login') {
+      await completeGoogleLogin({
+        code,
+        redirectUri: entry.redirectUri,
+        codeVerifier: entry.codeVerifier,
+        res,
+      });
       return;
     }
 
@@ -568,6 +710,8 @@ async function bootstrapServer() {
 
   app.get('/auth/callback', (req, res) => { void handleOAuthCallback(req, res); });
   app.get('/auth/callback/', (req, res) => { void handleOAuthCallback(req, res); });
+  app.get('/api/auth/tiktok/callback', (req, res) => { void handleOAuthCallback(req, res); });
+  app.get('/api/auth/tiktok/callback/', (req, res) => { void handleOAuthCallback(req, res); });
 
   app.post('/api/accounts/connect', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;

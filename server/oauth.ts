@@ -1,9 +1,12 @@
 import crypto from 'node:crypto';
+import type { Request } from 'express';
 import type { SocialProvider } from '../src/types.ts';
+
+export type OAuthPurpose = SocialProvider | 'google_login';
 
 interface OAuthStateEntry {
   userId: string;
-  provider: SocialProvider;
+  provider: OAuthPurpose;
   nonceHash: string;
   codeVerifier: string;
   redirectUri: string;
@@ -24,7 +27,21 @@ function getStateStore(): Map<string, OAuthStateEntry> {
   return globalRef.__avatixOauthStates;
 }
 
-export function getAppBaseUrl(): string {
+export function getAppBaseUrl(req?: Request): string {
+  if (req) {
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim();
+    if (rawHost) {
+      const isLocal = rawHost.startsWith('localhost') || rawHost.startsWith('127.0.0.1');
+      const proto = isLocal
+        ? 'http'
+        : String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+            .split(',')[0]
+            .trim();
+      return `${proto}://${rawHost}`.replace(/\/+$/, '');
+    }
+  }
   const configured = process.env.APP_URL?.trim();
   if (configured && configured !== 'MY_APP_URL') {
     return configured.replace(/\/+$/, '');
@@ -32,8 +49,19 @@ export function getAppBaseUrl(): string {
   return 'https://post.avatix.com.br';
 }
 
-export function getCallbackUrl(): string {
-  return `${getAppBaseUrl()}/auth/callback`;
+export function getCallbackUrl(provider?: OAuthPurpose, req?: Request): string {
+  const baseUrl = getAppBaseUrl(req);
+  if (provider === 'tiktok') {
+    const customTiktokRedirect = process.env.TIKTOK_REDIRECT_URI?.trim();
+    if (customTiktokRedirect) return customTiktokRedirect;
+    return `${baseUrl}/api/auth/tiktok/callback`;
+  }
+  if (provider === 'google_login') {
+    const customGoogleRedirect = process.env.GOOGLE_LOGIN_REDIRECT_URI?.trim();
+    if (customGoogleRedirect) return customGoogleRedirect;
+    return `${baseUrl}/auth/callback`;
+  }
+  return `${baseUrl}/auth/callback`;
 }
 
 export function sha256Hex(input: string): string {
@@ -46,7 +74,7 @@ export function createPkcePair(): { verifier: string; challenge: string } {
   return { verifier, challenge };
 }
 
-export function getProviderEnv(provider: SocialProvider): {
+export function getProviderEnv(provider: OAuthPurpose): {
   configured: boolean;
   clientId: string;
   clientSecret: string;
@@ -61,7 +89,7 @@ export function getProviderEnv(provider: SocialProvider): {
     const clientSecret = process.env.TIKTOK_CLIENT_SECRET?.trim() || '';
     return { configured: Boolean(clientId && clientSecret), clientId, clientSecret };
   }
-  if (provider === 'youtube' || provider === 'google_drive') {
+  if (provider === 'youtube' || provider === 'google_drive' || provider === 'google_login') {
     const clientId = process.env.GOOGLE_CLIENT_ID?.trim() || '';
     const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || '';
     return { configured: Boolean(clientId && clientSecret), clientId, clientSecret };
@@ -72,23 +100,25 @@ export function getProviderEnv(provider: SocialProvider): {
 }
 
 export function buildAuthorizationUrl(params: {
-  provider: SocialProvider;
+  provider: OAuthPurpose;
   userId: string;
+  req?: Request;
 }): { configured: boolean; url?: string; nonce?: string; redirectUri: string; reason?: string } {
   const env = getProviderEnv(params.provider);
-  const redirectUri = getCallbackUrl();
+  const redirectUri = getCallbackUrl(params.provider, params.req);
 
   if (!env.configured) {
     return {
       configured: false,
       redirectUri,
       reason:
-        'Credenciais OAuth de produção ainda não configuradas neste servidor (aprovação externa pendente). Use o modo demonstração sinalizado para testar.',
+        params.provider === 'google_login'
+          ? 'Entrar com Google exige GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET configurados no servidor.'
+          : 'Credenciais OAuth de produção ainda não configuradas neste servidor (aprovação externa pendente). Use o modo demonstração sinalizado para testar.',
     };
   }
 
   const store = getStateStore();
-  // Prune expired entries
   const now = Date.now();
   for (const [k, v] of store.entries()) {
     if (v.expiresAt <= now) store.delete(k);
@@ -145,6 +175,19 @@ export function buildAuthorizationUrl(params: {
       code_challenge_method: 'S256',
     });
     url = `https://www.tiktok.com/v2/auth/authorize/?${qs.toString()}`;
+  } else if (params.provider === 'google_login') {
+    const qs = new URLSearchParams({
+      client_id: env.clientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope: 'openid email profile',
+      access_type: 'online',
+      prompt: 'select_account',
+      state,
+      code_challenge: pkce.challenge,
+      code_challenge_method: 'S256',
+    });
+    url = `https://accounts.google.com/o/oauth2/v2/auth?${qs.toString()}`;
   } else if (params.provider === 'youtube' || params.provider === 'google_drive') {
     const scope =
       params.provider === 'youtube'
@@ -191,6 +234,59 @@ export function consumeOAuthState(
     return null;
   }
   return entry;
+}
+
+export async function exchangeGoogleLoginCode(params: {
+  code: string;
+  redirectUri: string;
+  codeVerifier: string;
+}): Promise<{ email: string; name: string; sub: string }> {
+  const env = getProviderEnv('google_login');
+  if (!env.configured) {
+    throw new Error('Credenciais GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET não configuradas.');
+  }
+
+  const body = new URLSearchParams({
+    client_id: env.clientId,
+    client_secret: env.clientSecret,
+    code: params.code,
+    grant_type: 'authorization_code',
+    redirect_uri: params.redirectUri,
+    code_verifier: params.codeVerifier,
+  });
+
+  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body,
+  });
+  const tokenData = (await tokenRes.json()) as {
+    access_token?: string;
+    error_description?: string;
+    error?: string;
+  };
+  if (!tokenRes.ok || !tokenData.access_token) {
+    throw new Error(tokenData.error_description || tokenData.error || 'Falha ao autenticar com o Google.');
+  }
+
+  const userRes = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+    headers: { Authorization: `Bearer ${tokenData.access_token}` },
+  });
+  const profile = (await userRes.json()) as {
+    sub?: string;
+    email?: string;
+    email_verified?: boolean;
+    name?: string;
+  };
+  if (!userRes.ok || !profile.email || !profile.email_verified) {
+    throw new Error('Conta Google sem e-mail verificado.');
+  }
+
+  return {
+    sub: profile.sub || profile.email,
+    email: profile.email.trim().toLowerCase(),
+    name: (profile.name || profile.email.split('@')[0] || 'Usuário Google').trim().slice(0, 80),
+  };
 }
 
 export async function exchangeCodeForTokens(params: {
@@ -264,9 +360,11 @@ export async function exchangeCodeForTokens(params: {
       refresh_token?: string;
       expires_in?: number;
       open_id?: string;
+      error_description?: string;
+      error?: string;
     };
     if (!res.ok || !data.access_token) {
-      throw new Error('Falha ao trocar código TikTok.');
+      throw new Error(data.error_description || data.error || 'Falha ao trocar código TikTok.');
     }
     return {
       accessToken: data.access_token,
