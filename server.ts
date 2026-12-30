@@ -345,6 +345,25 @@ async function bootstrapServer() {
   startScheduler();
 
   // ---- Public Routes ----
+  app.get(
+    [
+      '/tiktokXRRKbSCuY8NkqbIVvTqSG5CW6hTjejFo.txt',
+      '/auth/callback/tiktokXRRKbSCuY8NkqbIVvTqSG5CW6hTjejFo.txt',
+    ],
+    (_req, res) => {
+      const filePath = path.resolve(
+        process.cwd(),
+        'public/assets/aistudio/tiktokXRRKbSCuY8NkqbIVvTqSG5CW6hTjejFo_90b31c86.txt',
+      );
+      const content = fs.existsSync(filePath)
+        ? fs.readFileSync(filePath, 'utf8').trim()
+        : 'tiktok-developers-site-verification=XRRKbSCuY8NkqbIVvTqSG5CW6hTjejFo';
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.send(content);
+    },
+  );
+
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'avatix-post' });
   });
