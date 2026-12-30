@@ -589,8 +589,17 @@
   "mcpKeys": [],
   "mcpLogs": [],
   "schedulerState": {
-    "lastProcessedCount": 1,
+    "lastProcessedCount": 0,
     "recentRuns": [
+      {
+        "ranAt": "2026-12-30T18:29:27.610Z",
+        "trigger": "startup_recovery",
+        "dueCount": 0,
+        "processedCount": 0,
+        "succeededCount": 0,
+        "partialCount": 0,
+        "failedCount": 0
+      },
       {
         "ranAt": "2026-12-30T14:42:55.231Z",
         "trigger": "interval",
@@ -646,8 +655,8 @@
         "failedCount": 0
       }
     ],
-    "nextRunAt": "2026-12-30T14:43:10.245Z",
-    "lastRunAt": "2026-12-30T14:42:55.231Z",
+    "nextRunAt": "2026-12-30T18:37:11.142Z",
+    "lastRunAt": "2026-12-30T18:36:56.141Z",
     "lastTrigger": "interval"
   },
   "lastKnownAppUrl": "https://ais-dev-ufrvokcn4hxco767bk2nvh-617682738099.us-east1.run.app"

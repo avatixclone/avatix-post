@@ -26,6 +26,7 @@ import {
   fromSaoPauloDateTimeLocal,
   toSaoPauloDateTimeLocal,
 } from '../../lib/api';
+import { formatSpDayKey, formatSpDayLabel } from '../../lib/accountGroups';
 import { AccountBadge, formatAccountTypeLabel } from '../AccountBadge';
 
 interface QueueTabProps {
@@ -45,6 +46,7 @@ const STATUS_LABELS: Record<PostStatus, { label: string; color: string }> = {
 
 export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
   const [filter, setFilter] = useState<'all' | 'scheduled' | 'published' | 'partial' | 'failed'>('all');
+  const [viewMode, setViewMode] = useState<'grouped' | 'timeline'>('timeline');
   const [editingPost, setEditingPost] = useState<PublicPost | null>(null);
   const [editCaption, setEditCaption] = useState('');
   const [editNetworkCaptions, setEditNetworkCaptions] = useState<Record<string, string>>({});
@@ -271,27 +273,54 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1 rounded-xl bg-[#F4F2F8] p-1">
-          {[
-            { id: 'all', label: 'Todos' },
-            { id: 'scheduled', label: 'Agendados' },
-            { id: 'published', label: 'Publicados' },
-            { id: 'partial', label: 'Parciais' },
-            { id: 'failed', label: 'Erros e parciais' },
-          ].map((tab) => (
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1 rounded-xl bg-[#F4F2F8] p-1">
             <button
-              key={tab.id}
               type="button"
-              onClick={() => setFilter(tab.id as typeof filter)}
+              onClick={() => setViewMode('grouped')}
               className={`min-h-[36px] rounded-lg px-3 text-xs font-semibold transition-colors whitespace-nowrap ${
-                filter === tab.id
+                viewMode === 'grouped'
                   ? 'bg-white text-[#140B24] shadow-sm'
                   : 'text-[#584E6E] hover:text-[#140B24]'
               }`}
             >
-              {tab.label}
+              Por cliente e dia
             </button>
-          ))}
+            <button
+              type="button"
+              onClick={() => setViewMode('timeline')}
+              className={`min-h-[36px] rounded-lg px-3 text-xs font-semibold transition-colors whitespace-nowrap ${
+                viewMode === 'timeline'
+                  ? 'bg-white text-[#140B24] shadow-sm'
+                  : 'text-[#584E6E] hover:text-[#140B24]'
+              }`}
+            >
+              Linha do tempo
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1 rounded-xl bg-[#F4F2F8] p-1">
+            {[
+              { id: 'all', label: 'Todos' },
+              { id: 'scheduled', label: 'Agendados' },
+              { id: 'published', label: 'Publicados' },
+              { id: 'partial', label: 'Parciais' },
+              { id: 'failed', label: 'Erros e parciais' },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setFilter(tab.id as typeof filter)}
+                className={`min-h-[36px] rounded-lg px-3 text-xs font-semibold transition-colors whitespace-nowrap ${
+                  filter === tab.id
+                    ? 'bg-white text-[#140B24] shadow-sm'
+                    : 'text-[#584E6E] hover:text-[#140B24]'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -341,9 +370,8 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
             Agende suas mídias na aba Calendário para acompanhá-las aqui.
           </p>
         </div>
-      ) : (
-        <div className="space-y-4">
-          {filtered.map((post) => {
+      ) : (() => {
+        const renderPostCard = (post: PublicPost) => {
             const st = STATUS_LABELS[post.status] || STATUS_LABELS.scheduled;
             const isBusy = busyId === post.id;
             const rows = buildNetworkRows(post);
@@ -649,9 +677,54 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
                 </div>
               </article>
             );
-          })}
-        </div>
-      )}
+        };
+
+        if (viewMode === 'timeline') {
+          return <div className="space-y-4">{filtered.map(renderPostCard)}</div>;
+        }
+
+        const groups = new Map<string, { label: string; dayKey: string; clientName: string; posts: PublicPost[] }>();
+        for (const post of filtered) {
+          const dayKey = formatSpDayKey(post.scheduledAt);
+          const firstAcc = post.accountIds.map((id) => accountById.get(id)).find(Boolean);
+          const clientName =
+            firstAcc?.linkedPageName ||
+            firstAcc?.displayName ||
+            firstAcc?.handle ||
+            'Sem conta vinculada';
+          const groupKey = `${dayKey}::${clientName.toLowerCase()}`;
+          const existing = groups.get(groupKey);
+          if (existing) {
+            existing.posts.push(post);
+          } else {
+            groups.set(groupKey, {
+              label: `${formatSpDayLabel(dayKey)} · ${clientName}`,
+              dayKey,
+              clientName,
+              posts: [post],
+            });
+          }
+        }
+        const sortedGroups = Array.from(groups.values()).sort((a, b) => {
+          if (a.dayKey !== b.dayKey) return a.dayKey.localeCompare(b.dayKey);
+          return a.clientName.localeCompare(b.clientName, 'pt-BR');
+        });
+        return (
+          <div className="space-y-6">
+            {sortedGroups.map((g) => (
+              <section key={`${g.dayKey}-${g.clientName}`} className="space-y-3">
+                <div className="flex items-center justify-between border-b border-[#E4DFEE] pb-1.5">
+                  <h3 className="text-sm font-bold text-[#140B24]">{g.label}</h3>
+                  <span className="font-mono text-xs text-[#584E6E] tabular-nums">
+                    {g.posts.length} post{g.posts.length > 1 ? 's' : ''}
+                  </span>
+                </div>
+                <div className="space-y-3">{g.posts.map(renderPostCard)}</div>
+              </section>
+            ))}
+          </div>
+        );
+      })()}
 
       {/* Edit Modal */}
       {editingPost && (

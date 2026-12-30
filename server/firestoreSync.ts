@@ -111,6 +111,19 @@ function sanitizeMetaDiagnostic(diag?: MetaDiscoveryDiagnostic): Record<string, 
       status: String(r.status || 'empty').slice(0, 16),
       ...(r.error ? { error: String(r.error).slice(0, 260) } : {}),
     })),
+    ...(Array.isArray(diag.targetDiagnostics) && diag.targetDiagnostics.length > 0
+      ? {
+          targetDiagnostics: diag.targetDiagnostics.slice(0, 35).map((td) => ({
+            targetIdMasked: String(td.targetIdMasked || '****').slice(0, 40),
+            scopeOrRoute: String(td.scopeOrRoute || '').slice(0, 80),
+            ...(td.pageName ? { pageName: String(td.pageName).slice(0, 120) } : {}),
+            status: String(td.status || 'error').slice(0, 24),
+            becameCard: Boolean(td.becameCard),
+            hasPageToken: Boolean(td.hasPageToken),
+            ...(td.error ? { error: String(td.error).slice(0, 260) } : {}),
+          })),
+        }
+      : {}),
     totalUniquePages: Number(diag.totalUniquePages || 0),
     pagesWithInstagram: Number(diag.pagesWithInstagram || 0),
     diagnosisCode: String(diag.diagnosisCode || 'OK').slice(0, 48),
@@ -349,7 +362,43 @@ export async function ensureAndHydrateUserFromFirestore(
       reconciledAccounts.push(localAcc);
     }
   }
-  db.accounts = db.accounts.filter((a) => a.userId !== uid).concat(reconciledAccounts);
+  // Safe non-destructive deduplication strictly by provider + official externalId (never drops a different provider!)
+  const scoreAccountHealth = (a: StoredAccount): number => {
+    let score = 0;
+    if (a.status === 'active') score += 100;
+    if (a.pageId) score += 20;
+    if (a.linkedPageName) score += 15;
+    if (a.encryptedPageAccessToken) score += 30;
+    if (!a.profileFetchError) score += 10;
+    if (a.handle && a.handle.startsWith('@')) score += 5;
+    return score;
+  };
+  const dedupedByKey = new Map<string, StoredAccount>();
+  const finalAccounts: StoredAccount[] = [];
+  for (const acc of reconciledAccounts) {
+    const extId = String(acc.externalId || '').trim();
+    if (acc.status === 'revoked' || !extId) {
+      finalAccounts.push(acc);
+      continue;
+    }
+    const key = `${acc.provider}::${extId}`;
+    const existing = dedupedByKey.get(key);
+    if (!existing) {
+      dedupedByKey.set(key, acc);
+      finalAccounts.push(acc);
+      continue;
+    }
+    const existingScore = scoreAccountHealth(existing);
+    const accScore = scoreAccountHealth(acc);
+    const existingMs = Date.parse(existing.lastCheckedAt || '') || 0;
+    const accMs = Date.parse(acc.lastCheckedAt || '') || 0;
+    if (accScore > existingScore || (accScore === existingScore && accMs > existingMs)) {
+      const idx = finalAccounts.indexOf(existing);
+      if (idx >= 0) finalAccounts[idx] = acc;
+      dedupedByKey.set(key, acc);
+    }
+  }
+  db.accounts = db.accounts.filter((a) => a.userId !== uid).concat(finalAccounts);
 
   const mediaToCleanupInFs: StoredMedia[] = [];
   const mediaToCacheLocally: StoredMedia[] = [];

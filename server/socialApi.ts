@@ -5,6 +5,7 @@ import type {
   MetaDiscoveryErrorCode,
   MetaGranularScopeDiagnostic,
   MetaRouteDiagnostic,
+  MetaTargetDiagnostic,
   SocialProvider,
 } from '../src/types.ts';
 import { decryptString, signMediaDownloadToken } from './crypto.ts';
@@ -13,6 +14,7 @@ import { resolveRuntimeBaseUrl, type StoredAccount, type StoredMedia, type Store
 export interface MetaAuthorizedPage extends MetaAuthorizedPageInfo {
   pageAccessToken: string;
   hasDedicatedPageToken?: boolean;
+  pendingToken?: boolean;
 }
 
 export interface FetchedAccountProfile {
@@ -393,8 +395,15 @@ export async function inspectMetaTokenAndPermissions(
   };
 }
 
-const META_PAGE_FIELDS =
-  'id,name,username,picture{url},access_token,tasks,instagram_business_account{id,username,name,profile_picture_url},connected_instagram_account{id,username,name,profile_picture_url}';
+// Primary Page fields intentionally omit `tasks` because Meta returns error 100 ("nonexisting field")
+// on granular/client targets that lack Business Manager task ACL visibility.
+const META_PAGE_FIELDS_PRIMARY =
+  'id,name,username,picture{url},instagram_business_account{id,username,name,profile_picture_url},access_token';
+const META_PAGE_FIELDS_NO_IG = 'id,name,username,picture{url},access_token';
+const META_PAGE_FIELDS_BARE_WITH_TOKEN = 'id,name,access_token';
+const META_PAGE_FIELDS_IDENTITY_IG =
+  'id,name,username,picture{url},instagram_business_account{id,username,name,profile_picture_url}';
+const META_PAGE_FIELDS_IDENTITY_MIN = 'id,name';
 
 export interface MetaDiscoveryResult {
   pages: MetaAuthorizedPage[];
@@ -439,6 +448,26 @@ export async function discoverMetaPagesAndInstagram(
   let hasDevOrReviewError = tokenInfo.hasDevOrReviewError;
 
   const pageMap = new Map<string, MetaAuthorizedPage>();
+  const targetDiagMap = new Map<string, MetaTargetDiagnostic>();
+  const recordTargetDiag = (
+    rawId: string,
+    scopeOrRoute: string,
+    patch: Partial<MetaTargetDiagnostic>,
+  ) => {
+    const masked = maskMetaTargetId(rawId);
+    const key = `${masked}::${scopeOrRoute}`;
+    const prev = targetDiagMap.get(key);
+    const merged: MetaTargetDiagnostic = {
+      targetIdMasked: masked,
+      scopeOrRoute,
+      pageName: patch.pageName ?? prev?.pageName,
+      status: patch.status ?? prev?.status ?? 'error',
+      becameCard: Boolean(patch.becameCard ?? prev?.becameCard ?? false),
+      hasPageToken: Boolean(patch.hasPageToken ?? prev?.hasPageToken ?? false),
+      error: patch.error !== undefined ? patch.error : prev?.error,
+    };
+    targetDiagMap.set(key, merged);
+  };
   const standaloneIgMap = new Map<
     string,
     {
@@ -451,10 +480,11 @@ export async function discoverMetaPagesAndInstagram(
   >();
 
   const SOURCE_PRIORITY: Record<NonNullable<MetaAuthorizedPageInfo['source']>, number> = {
+    granular_target: 6,
     owned_page: 5,
     me_accounts: 4,
     page_token: 3,
-    granular_target: 2,
+    manual_lookup: 2,
     client_page: 1,
   };
 
@@ -478,10 +508,13 @@ export async function discoverMetaPagesAndInstagram(
         ...(Array.isArray(p.tasks) ? p.tasks.map((t) => String(t).trim()).filter(Boolean) : []),
       ]),
     );
-    const hasDedicated = Boolean(p.access_token && p.access_token !== accessToken);
-    const pageToken = p.access_token
+    const returnedDedicated = Boolean(p.access_token && p.access_token !== accessToken);
+    const hasDedicated = Boolean(existing?.hasDedicatedPageToken || returnedDedicated);
+    const pageToken = returnedDedicated
       ? String(p.access_token)
-      : existing?.pageAccessToken || accessToken;
+      : existing?.hasDedicatedPageToken
+        ? existing.pageAccessToken
+        : '';
     const nextIg = rawIg?.id
       ? {
           id: String(rawIg.id),
@@ -518,7 +551,8 @@ export async function discoverMetaPagesAndInstagram(
           ? mergedTasks.includes('CREATE_CONTENT') || mergedTasks.includes('MANAGE')
           : existing?.canCreateContent,
       pageAccessToken: pageToken,
-      hasDedicatedPageToken: Boolean(existing?.hasDedicatedPageToken || hasDedicated),
+      hasDedicatedPageToken: hasDedicated,
+      pendingToken: !hasDedicated,
       instagramBusiness: nextIg,
     });
   };
@@ -577,15 +611,17 @@ export async function discoverMetaPagesAndInstagram(
       });
     }
   } else {
-    const META_PAGE_FIELDS_MIN =
-      'id,name,username,access_token,instagram_business_account{id,username,name,profile_picture_url}';
-    const META_PAGE_FIELDS_BARE = 'id,name,access_token';
-
     const enrichSinglePageById = async (
       pageId: string,
       source: NonNullable<MetaAuthorizedPageInfo['source']>,
-    ): Promise<{ ok: boolean; error?: string; notPage?: boolean }> => {
-      const candidates = [META_PAGE_FIELDS, META_PAGE_FIELDS_MIN, META_PAGE_FIELDS_BARE];
+    ): Promise<{ ok: boolean; page?: MetaAuthorizedPage; error?: string }> => {
+      const candidates = [
+        META_PAGE_FIELDS_PRIMARY,
+        META_PAGE_FIELDS_NO_IG,
+        META_PAGE_FIELDS_BARE_WITH_TOKEN,
+        META_PAGE_FIELDS_IDENTITY_IG,
+        META_PAGE_FIELDS_IDENTITY_MIN,
+      ];
       let lastErr: string | undefined;
       for (const fields of candidates) {
         const nodeQs = new URLSearchParams({
@@ -596,16 +632,18 @@ export async function discoverMetaPagesAndInstagram(
         const nodeParsed = await parseJsonSafe(nodeRes);
         if (nodeRes.ok && nodeParsed.json?.id) {
           upsertPage(nodeParsed.json as RawMetaPageNode, source);
-          return { ok: true };
+          const stored = pageMap.get(String(nodeParsed.json.id).trim());
+          // If we matched an identity-only node (no access_token), keep trying? No, token candidates already ran first!
+          return { ok: true, page: stored };
         }
         const err = extractApiError(nodeRes.status, nodeParsed, secrets);
         const flags = classifyMetaGraphError(err.code, err.message);
         if (flags.isExpired) hasExpiredError = true;
         if (flags.isDevOrReview) hasDevOrReviewError = true;
         lastErr = `${err.code}: ${err.message}`;
-        // If node isn't a Page (e.g. IGUser or Business), don't loop bare fields unless field ACL issue
-        if (err.code === '100' && /nonexisting field/i.test(err.message)) {
-          return { ok: false, error: lastErr, notPage: true };
+        // NEVER return early on nonexisting field — try fallback field sets so a missing field/ACL never drops a valid Page target!
+        if (err.code === '190') {
+          break;
         }
       }
       return { ok: false, error: lastErr };
@@ -655,37 +693,113 @@ export async function discoverMetaPagesAndInstagram(
         return { count: localCount, error: localErr };
       };
 
-      const firstAttempt = await tryFieldSet(META_PAGE_FIELDS);
+      const firstAttempt = await tryFieldSet(META_PAGE_FIELDS_PRIMARY);
       count = firstAttempt.count;
       routeError = firstAttempt.error;
 
-      // Fallback when rich META_PAGE_FIELDS gets dropped or blocked on client/business pages
       if (count === 0) {
-        const minAttempt = await tryFieldSet(META_PAGE_FIELDS_MIN);
-        if (minAttempt.count > 0) {
-          count = minAttempt.count;
+        const noIgAttempt = await tryFieldSet(META_PAGE_FIELDS_NO_IG);
+        if (noIgAttempt.count > 0) {
+          count = noIgAttempt.count;
           routeError = undefined;
           for (const p of Array.from(pageMap.values())) {
-            if (!p.avatarUrl || !p.tasks) {
+            if (!p.instagramBusiness) {
               await enrichSinglePageById(p.pageId, source);
             }
           }
         } else {
-          const bareAttempt = await tryFieldSet(META_PAGE_FIELDS_BARE);
+          const bareAttempt = await tryFieldSet(META_PAGE_FIELDS_BARE_WITH_TOKEN);
           if (bareAttempt.count > 0) {
             count = bareAttempt.count;
             routeError = undefined;
             for (const p of Array.from(pageMap.values())) {
               await enrichSinglePageById(p.pageId, source);
             }
-          } else if (!routeError && minAttempt.error) {
-            routeError = minAttempt.error;
+          } else {
+            const idAttempt = await tryFieldSet(META_PAGE_FIELDS_IDENTITY_IG);
+            if (idAttempt.count > 0) {
+              count = idAttempt.count;
+              routeError = undefined;
+            } else if (!routeError && noIgAttempt.error) {
+              routeError = noIgAttempt.error;
+            }
           }
         }
       }
 
       return { count, error: routeError };
     };
+
+    // PRIMARY ROUTE: granular_scopes target_ids from pages_show_list / pages_manage_posts / pages_read_engagement
+    const igScopeKeys = new Set([
+      'instagram_basic',
+      'instagram_content_publish',
+      'instagram_manage_insights',
+      'instagram_manage_comments',
+      'instagram_business_basic',
+      'instagram_business_content_publish',
+    ]);
+    const businessScopeKeys = new Set(['business_management', 'ads_management', 'ads_read']);
+    const priorityPageScopes = new Set(['pages_show_list', 'pages_manage_posts', 'pages_read_engagement']);
+
+    const pageTargetScopeMap = new Map<string, string>();
+    const allIgTargetIds = new Set<string>();
+    const allBusinessTargetIds = new Set<string>();
+
+    for (const [scopeKey, ids] of tokenInfo.rawTargetIdsByScope.entries()) {
+      for (const rawId of ids) {
+        if (!rawId) continue;
+        if (igScopeKeys.has(scopeKey)) {
+          allIgTargetIds.add(rawId);
+        } else if (businessScopeKeys.has(scopeKey)) {
+          allBusinessTargetIds.add(rawId);
+        } else if (priorityPageScopes.has(scopeKey) || !pageTargetScopeMap.has(rawId)) {
+          pageTargetScopeMap.set(rawId, scopeKey);
+        }
+      }
+    }
+
+    const pageTargetEntries = Array.from(pageTargetScopeMap.entries()).slice(0, 35);
+    let granularFound = 0;
+    let granularError: string | undefined;
+    const granularFoundCountInc = () => {
+      granularFound += 1;
+    };
+
+    for (const [targetId, scopeName] of pageTargetEntries) {
+      try {
+        const outcome = await enrichSinglePageById(targetId, 'granular_target');
+        if (outcome.ok && outcome.page) {
+          granularFound += 1;
+          recordTargetDiag(targetId, `granular:${scopeName}`, {
+            pageName: outcome.page.pageName,
+            hasPageToken: Boolean(outcome.page.hasDedicatedPageToken),
+            status: outcome.page.hasDedicatedPageToken ? 'already_linked' : 'pending_token',
+            becameCard: false,
+            error: outcome.page.hasDedicatedPageToken
+              ? undefined
+              : 'Meta retornou a Página sem access_token dedicado. Reconecte incluindo a empresa desta Página.',
+          });
+        } else {
+          if (outcome.error) granularError = granularError || outcome.error;
+          recordTargetDiag(targetId, `granular:${scopeName}`, {
+            hasPageToken: false,
+            status: 'error',
+            becameCard: false,
+            error: outcome.error || 'Target não retornado pela Graph API.',
+          });
+        }
+      } catch (err) {
+        const msg = sanitizeSecretText(err instanceof Error ? err.message : String(err), secrets).slice(0, 240);
+        granularError = granularError || msg;
+        recordTargetDiag(targetId, `granular:${scopeName}`, {
+          hasPageToken: false,
+          status: 'error',
+          becameCard: false,
+          error: msg,
+        });
+      }
+    }
 
     // Route 1: /me/accounts (with minimal-fields fallback + /{userId}/accounts sanity check)
     try {
@@ -853,76 +967,25 @@ export async function discoverMetaPagesAndInstagram(
       );
     }
 
-    // Route 3: ALL granular_scopes target_ids from debug_token (not just hardcoded 5 scopes)
-    const igScopeKeys = new Set([
-      'instagram_basic',
-      'instagram_content_publish',
-      'instagram_manage_insights',
-      'instagram_manage_comments',
-      'instagram_business_basic',
-      'instagram_business_content_publish',
-    ]);
-    const businessScopeKeys = new Set(['business_management', 'ads_management', 'ads_read']);
-
-    const allPageOrAssetTargetIds = new Set<string>();
-    const allIgTargetIds = new Set<string>();
-    const allBusinessTargetIds = new Set<string>();
-
-    for (const [scopeKey, ids] of tokenInfo.rawTargetIdsByScope.entries()) {
-      for (const rawId of ids) {
-        if (!rawId) continue;
-        if (igScopeKeys.has(scopeKey)) {
-          allIgTargetIds.add(rawId);
-        } else if (businessScopeKeys.has(scopeKey)) {
-          allBusinessTargetIds.add(rawId);
-        } else {
-          allPageOrAssetTargetIds.add(rawId);
-        }
-      }
-    }
-
-    // Inspect any Business IDs returned inside business_management granular target_ids even if /me/businesses was empty!
+    // Secondary Route: business_management granular IDs (non-fatal)
     for (const bizTargetId of Array.from(allBusinessTargetIds).slice(0, 15)) {
       await inspectBusinessPages(bizTargetId);
-      // Could also be a Page ID in rare setups if not already a business
       if (!pageMap.has(bizTargetId)) {
         const probe = await enrichSinglePageById(bizTargetId, 'granular_target');
-        if (probe.ok) granularFoundCountInc();
-      }
-    }
-
-    const pageTargetIds = Array.from(allPageOrAssetTargetIds).slice(0, 35);
-    const igTargetIds = Array.from(allIgTargetIds).slice(0, 35);
-
-    let granularFound = 0;
-    function granularFoundCountInc() {
-      granularFound += 1;
-    }
-    let granularError: string | undefined;
-
-    for (const targetId of pageTargetIds) {
-      const existingPage = pageMap.get(targetId);
-      const alreadyHasFull =
-        Boolean(existingPage) &&
-        Boolean(existingPage?.instagramBusiness?.id) &&
-        Boolean(existingPage?.hasDedicatedPageToken);
-      if (alreadyHasFull) {
-        granularFound += 1;
-        continue;
-      }
-      try {
-        const outcome = await enrichSinglePageById(targetId, 'granular_target');
-        if (outcome.ok) {
-          granularFound += 1;
-        } else if (outcome.error) {
-          granularError = granularError || outcome.error;
+        if (probe.ok) {
+          granularFoundCountInc();
+          if (probe.page) {
+            recordTargetDiag(bizTargetId, 'granular:business_management', {
+              pageName: probe.page.pageName,
+              hasPageToken: Boolean(probe.page.hasDedicatedPageToken),
+              status: probe.page.hasDedicatedPageToken ? 'already_linked' : 'pending_token',
+            });
+          }
         }
-      } catch (err) {
-        granularError =
-          granularError ||
-          sanitizeSecretText(err instanceof Error ? err.message : String(err), secrets).slice(0, 240);
       }
     }
+
+    const igTargetIds = Array.from(allIgTargetIds).slice(0, 35);
 
     // Also resolve IG granular target IDs directly when not yet attached to any discovered Page
     const discoveredIgIds = new Set(
@@ -950,9 +1013,29 @@ export async function discoverMetaPagesAndInstagram(
             avatarUrl: igNode.profile_picture_url ? String(igNode.profile_picture_url) : undefined,
             source: 'granular_ig_target',
           });
+          recordTargetDiag(igTargetId, 'granular:instagram', {
+            pageName: igNode.username ? `@${igNode.username}` : igNode.name,
+            hasPageToken: false,
+            status: 'already_linked',
+          });
         }
       } catch {
         // ignore optional IG target error if Page lookup already captured error
+      }
+    }
+
+    // Re-sync targetDiagnostics with latest page tokens discovered via /me/accounts or /me/businesses
+    for (const [targetId, scopeName] of pageTargetEntries) {
+      const latest = pageMap.get(targetId);
+      if (latest) {
+        recordTargetDiag(targetId, `granular:${scopeName}`, {
+          pageName: latest.pageName,
+          hasPageToken: Boolean(latest.hasDedicatedPageToken),
+          status: latest.hasDedicatedPageToken ? 'already_linked' : 'pending_token',
+          error: latest.hasDedicatedPageToken
+            ? undefined
+            : 'Meta retornou a Página sem access_token dedicado. Reconecte incluindo a empresa desta Página.',
+        });
       }
     }
 
@@ -960,7 +1043,7 @@ export async function discoverMetaPagesAndInstagram(
       route: 'granular_scopes/{id}',
       count: granularFound,
       status:
-        pageTargetIds.length === 0 && igTargetIds.length === 0 && allBusinessTargetIds.size === 0
+        pageTargetEntries.length === 0 && igTargetIds.length === 0 && allBusinessTargetIds.size === 0
           ? 'empty'
           : granularFound > 0
             ? 'ok'
@@ -970,7 +1053,7 @@ export async function discoverMetaPagesAndInstagram(
       ...(granularError ? { error: granularError } : {}),
     });
 
-    // Route 3b: Known Page IDs already stored on this user's Meta accounts (e.g., Instagram linked to client Page!)
+    // Route 3b: Known Page IDs already stored on this user's Meta accounts (non-fatal!)
     const knownPageCandidates = Array.from(
       new Set((options?.knownPageIds || []).map((id) => String(id).trim()).filter(Boolean)),
     );
@@ -981,19 +1064,41 @@ export async function discoverMetaPagesAndInstagram(
         const existingPage = pageMap.get(knownPageId);
         if (existingPage && existingPage.hasDedicatedPageToken) {
           knownFound += 1;
+          recordTargetDiag(knownPageId, 'known_accounts', {
+            pageName: existingPage.pageName,
+            hasPageToken: true,
+            status: 'already_linked',
+          });
           continue;
         }
         try {
           const outcome = await enrichSinglePageById(knownPageId, 'granular_target');
-          if (outcome.ok) {
+          if (outcome.ok && outcome.page) {
             knownFound += 1;
+            recordTargetDiag(knownPageId, 'known_accounts', {
+              pageName: outcome.page.pageName,
+              hasPageToken: Boolean(outcome.page.hasDedicatedPageToken),
+              status: outcome.page.hasDedicatedPageToken ? 'already_linked' : 'pending_token',
+              error: outcome.page.hasDedicatedPageToken
+                ? undefined
+                : 'Página conhecida sem token dedicado nesta autorização.',
+            });
           } else if (outcome.error) {
             knownError = knownError || outcome.error;
+            recordTargetDiag(knownPageId, 'known_accounts', {
+              hasPageToken: false,
+              status: 'error',
+              error: outcome.error,
+            });
           }
         } catch (err) {
-          knownError =
-            knownError ||
-            sanitizeSecretText(err instanceof Error ? err.message : String(err), secrets).slice(0, 240);
+          const msg = sanitizeSecretText(err instanceof Error ? err.message : String(err), secrets).slice(0, 240);
+          knownError = knownError || msg;
+          recordTargetDiag(knownPageId, 'known_accounts', {
+            hasPageToken: false,
+            status: 'error',
+            error: msg,
+          });
         }
       }
       routes.push({
@@ -1002,6 +1107,20 @@ export async function discoverMetaPagesAndInstagram(
         status: knownFound > 0 ? 'ok' : knownError ? 'error' : 'empty',
         ...(knownError && knownFound === 0 ? { error: knownError } : {}),
       });
+    }
+
+    // Also include any pages discovered ONLY via /me/accounts or business edges
+    for (const p of pageMap.values()) {
+      const masked = maskMetaTargetId(p.pageId);
+      const alreadyTracked = Array.from(targetDiagMap.values()).some((td) => td.targetIdMasked === masked);
+      if (!alreadyTracked) {
+        recordTargetDiag(p.pageId, p.source || 'edge', {
+          pageName: p.pageName,
+          hasPageToken: Boolean(p.hasDedicatedPageToken),
+          status: p.hasDedicatedPageToken ? 'already_linked' : 'pending_token',
+          error: p.hasDedicatedPageToken ? undefined : 'Sem token dedicado de Página.',
+        });
+      }
     }
 
     // Route 4 fallback if tokenType === 'PAGE' directly
@@ -1210,6 +1329,7 @@ export async function discoverMetaPagesAndInstagram(
     permissionsDeclined: tokenInfo.permissionsDeclined,
     granularScopes: tokenInfo.granularScopes,
     routes,
+    targetDiagnostics: Array.from(targetDiagMap.values()).slice(0, 35),
     totalUniquePages: pages.length,
     pagesWithInstagram,
     diagnosisCode,
@@ -1525,6 +1645,9 @@ export async function fetchAccountProfile(
           .filter((p) => existingPageIdSet.has(p.pageId))
           .map((p) => p.pageName)
           .join(', ');
+        const pendingNames = unlinkedPages
+          .filter((p) => p.pendingToken || !p.hasDedicatedPageToken)
+          .map((p) => p.pageName);
         return {
           handle: 'Selecione sua Página',
           displayName: `Facebook (${discovery.pages.length} Páginas encontradas)`,
@@ -1537,8 +1660,10 @@ export async function fetchAccountProfile(
           discoveredPages: discovery.pages,
           profileFetchError:
             unlinkedPages.length === 0 && discovery.pages.length > 0
-              ? `A Meta retornou apenas Página(s) já vinculada(s) (${alreadyLinkedNames}) e nenhuma nova Página. Use o seletor ou clique em "Incluir business_management" / "Autorizar outras Páginas na Meta".`
-              : 'Mais de uma nova Página do Facebook foi retornada pela Meta. Escolha qual(is) adicionar como conta separada (as existentes permanecem intactas).',
+              ? `A Meta retornou apenas Página(s) já vinculada(s) (${alreadyLinkedNames}) e nenhuma nova Página. Use o seletor ou clique em "Reconectar incluindo a empresa desta Página".`
+              : pendingNames.length > 0
+                ? `A(s) Página(s) ${pendingNames.join(', ')} foi(ram) localizada(s), mas a Meta não liberou o token de publicação. Clique em "Reconectar incluindo a empresa desta Página".`
+                : 'Mais de uma nova Página do Facebook foi retornada pela Meta. Escolha qual(is) adicionar como conta separada (as existentes permanecem intactas).',
           availablePagesCount: discovery.pages.length,
         };
       }
@@ -1551,6 +1676,21 @@ export async function fetchAccountProfile(
             ? discovery.pages[0]
             : undefined);
       if (chosenPage) {
+        if (chosenPage.pendingToken || !chosenPage.hasDedicatedPageToken) {
+          return {
+            handle: chosenPage.username ? `@${chosenPage.username}` : 'Token pendente',
+            displayName: chosenPage.pageName,
+            externalId: undefined,
+            pageId: undefined,
+            accountType: 'page',
+            metaPermissions: discovery.diagnostic.permissionsGranted,
+            metaDiagnostic: discovery.diagnostic,
+            requiresPageSelection: true,
+            discoveredPages: discovery.pages,
+            profileFetchError: `A Página "${chosenPage.pageName}" foi localizada, mas a Meta não liberou o token de publicação desta Página. Clique em "Reconectar incluindo a empresa desta Página".`,
+            availablePagesCount: discovery.pages.length,
+          };
+        }
         const handle = chosenPage.username ? `@${chosenPage.username}` : chosenPage.pageName;
         const ig = chosenPage.instagramBusiness;
         const permissionIssue =
@@ -2556,3 +2696,224 @@ export async function publishToOfficialNetwork(params: {
     };
   }
 }
+
+const ALLOWED_FACEBOOK_HOSTS = new Set([
+  'facebook.com',
+  'www.facebook.com',
+  'm.facebook.com',
+  'web.facebook.com',
+  'fb.com',
+  'www.fb.com',
+]);
+
+const RESERVED_FB_PATHS = new Set([
+  'home',
+  'login',
+  'dialog',
+  'sharer',
+  'share',
+  'watch',
+  'groups',
+  'events',
+  'marketplace',
+  'pages',
+  'settings',
+  'help',
+  'privacy',
+  'policies',
+  'story.php',
+  'permalink.php',
+  'photo.php',
+  'video.php',
+]);
+
+/**
+ * Strictly parses a numeric Page ID or an official facebook.com / fb.com link.
+ * NEVER performs any HTTP request to the user-supplied URL (prevents SSRF).
+ */
+export function parseManualMetaPageInput(rawInput: string): {
+  ok: boolean;
+  identifier?: string;
+  kind?: 'id' | 'slug';
+  error?: string;
+} {
+  const input = String(rawInput || '').trim();
+  if (!input) {
+    return { ok: false, error: 'Informe o ID numérico ou o link oficial da Página do Facebook.' };
+  }
+  if (input.length > 300) {
+    return { ok: false, error: 'Entrada muito longa. Cole apenas o ID ou o link da Página.' };
+  }
+
+  // Plain numeric Page ID (digits only)
+  if (/^\d{5,30}$/.test(input)) {
+    return { ok: true, identifier: input, kind: 'id' };
+  }
+
+  // Plain username slug without slashes or protocol
+  if (/^[A-Za-z0-9._-]{3,100}$/.test(input) && !input.includes('..')) {
+    return { ok: true, identifier: input.replace(/^@/, ''), kind: 'slug' };
+  }
+
+  let parsedUrl: URL;
+  try {
+    const withProto = /^https?:\/\//i.test(input) ? input : `https://${input}`;
+    parsedUrl = new URL(withProto);
+  } catch {
+    return { ok: false, error: 'Formato inválido. Use o ID numérico ou um link https://www.facebook.com/...' };
+  }
+
+  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+    return { ok: false, error: 'Use apenas link https:// do Facebook ou o ID numérico.' };
+  }
+
+  const host = parsedUrl.hostname.toLowerCase();
+  if (!ALLOWED_FACEBOOK_HOSTS.has(host)) {
+    return {
+      ok: false,
+      error: 'Apenas links oficiais de facebook.com ou fb.com (ou o ID numérico da Página) são permitidos.',
+    };
+  }
+
+  const idParam = parsedUrl.searchParams.get('id')?.trim();
+  if (idParam && /^\d{5,30}$/.test(idParam)) {
+    return { ok: true, identifier: idParam, kind: 'id' };
+  }
+
+  const segments = parsedUrl.pathname
+    .split('/')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (segments.length === 0) {
+    return { ok: false, error: 'O link informado não contém o identificador da Página.' };
+  }
+
+  // Support /pages/Nome-Da-Pagina/123456789012345 and /p/Nome-123456789012345/
+  if (segments[0].toLowerCase() === 'pages') {
+    const tail = segments[segments.length - 1];
+    if (/^\d{5,30}$/.test(tail)) {
+      return { ok: true, identifier: tail, kind: 'id' };
+    }
+    return { ok: false, error: 'Link de Página incompleto. Copie o endereço completo ou use o ID numérico.' };
+  }
+
+  if (segments[0].toLowerCase() === 'p' && segments[1]) {
+    const matchDigits = segments[1].match(/(\d{8,30})$/);
+    if (matchDigits) {
+      return { ok: true, identifier: matchDigits[1], kind: 'id' };
+    }
+  }
+
+  const first = segments[0];
+  if (RESERVED_FB_PATHS.has(first.toLowerCase())) {
+    return { ok: false, error: 'Esse link não aponta para uma Página do Facebook válida.' };
+  }
+
+  if (/^\d{5,30}$/.test(first)) {
+    return { ok: true, identifier: first, kind: 'id' };
+  }
+
+  if (!/^[A-Za-z0-9._-]{2,100}$/.test(first)) {
+    return { ok: false, error: 'Nome da Página inválido no link informado.' };
+  }
+
+  return { ok: true, identifier: first, kind: 'slug' };
+}
+
+export async function lookupManualMetaPageByInput(
+  rawInput: string,
+  candidateTokens: string[],
+): Promise<{
+  ok: boolean;
+  page?: MetaAuthorizedPage;
+  tokenUsed?: string;
+  identifierMasked?: string;
+  error?: string;
+}> {
+  const parsedInput = parseManualMetaPageInput(rawInput);
+  if (!parsedInput.ok || !parsedInput.identifier) {
+    return { ok: false, error: parsedInput.error || 'Entrada inválida.' };
+  }
+  const identifier = parsedInput.identifier;
+  const identifierMasked = maskMetaTargetId(identifier);
+  const tokens = Array.from(new Set(candidateTokens.map((t) => String(t || '').trim()).filter(Boolean)));
+  if (tokens.length === 0) {
+    return {
+      ok: false,
+      identifierMasked,
+      error: 'Conecte primeiro sua conta Meta via OAuth para validar a Página com segurança.',
+    };
+  }
+
+  const bases = getApiBaseOverrides();
+  const secrets = [
+    ...tokens,
+    process.env.META_APP_SECRET,
+    process.env.INSTAGRAM_APP_SECRET,
+  ];
+  const fieldCandidates = [
+    META_PAGE_FIELDS_PRIMARY,
+    META_PAGE_FIELDS_NO_IG,
+    META_PAGE_FIELDS_BARE_WITH_TOKEN,
+    META_PAGE_FIELDS_IDENTITY_IG,
+    META_PAGE_FIELDS_IDENTITY_MIN,
+  ];
+
+  let lastError = 'Não foi possível validar esta Página na API oficial da Meta.';
+  for (const token of tokens) {
+    for (const fields of fieldCandidates) {
+      try {
+        const qs = new URLSearchParams({ fields, access_token: token });
+        const res = await fetch(`${bases.graphFb}/${encodeURIComponent(identifier)}?${qs.toString()}`);
+        const parsed = await parseJsonSafe(res);
+        if (res.ok && parsed.json?.id) {
+          const raw = parsed.json as RawMetaPageNode;
+          const pageId = String(raw.id).trim();
+          const hasDedicated = Boolean(raw.access_token && raw.access_token !== token);
+          const rawIg = raw.instagram_business_account?.id
+            ? raw.instagram_business_account
+            : raw.connected_instagram_account?.id
+              ? raw.connected_instagram_account
+              : undefined;
+          const page: MetaAuthorizedPage = {
+            pageId,
+            pageName: String(raw.name || 'Página do Facebook').trim().slice(0, 120),
+            username: raw.username ? String(raw.username).replace(/^@/, '') : undefined,
+            avatarUrl: raw.picture?.data?.url ? String(raw.picture.data.url) : undefined,
+            source: 'manual_lookup',
+            pageAccessToken: hasDedicated ? String(raw.access_token) : '',
+            hasDedicatedPageToken: hasDedicated,
+            pendingToken: !hasDedicated,
+            instagramBusiness: rawIg?.id
+              ? {
+                  id: String(rawIg.id),
+                  username: rawIg.username ? String(rawIg.username).replace(/^@/, '') : undefined,
+                  name: rawIg.name ? String(rawIg.name).trim().slice(0, 120) : undefined,
+                  avatarUrl: rawIg.profile_picture_url ? String(rawIg.profile_picture_url) : undefined,
+                }
+              : undefined,
+          };
+          return {
+            ok: true,
+            page,
+            tokenUsed: token,
+            identifierMasked: maskMetaTargetId(pageId),
+          };
+        }
+        const err = extractApiError(res.status, parsed, secrets);
+        lastError = `Meta (${err.code}): ${err.message}`;
+        if (err.code === '190') break;
+      } catch (err) {
+        lastError = sanitizeSecretText(err instanceof Error ? err.message : String(err), secrets).slice(0, 260);
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    identifierMasked,
+    error: lastError,
+  };
+}
+

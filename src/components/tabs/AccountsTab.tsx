@@ -1,5 +1,16 @@
 import React, { useState } from 'react';
-import { AlertTriangle, Check, ChevronDown, ChevronUp, Info, Layers, RefreshCw, ShieldCheck, Unlink } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Info,
+  Layers,
+  Link2,
+  RefreshCw,
+  ShieldCheck,
+  Unlink,
+} from 'lucide-react';
 import {
   PROVIDER_META,
   type DashboardSnapshot,
@@ -9,6 +20,7 @@ import {
   type SocialProvider,
 } from '../../types';
 import { apiRequest, formatShortDatePtBr } from '../../lib/api';
+import { maskOfficialId } from '../../lib/accountGroups';
 import { AccountBadge } from '../AccountBadge';
 
 interface AccountsTabProps {
@@ -50,6 +62,18 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
   const [pagePickerDiagnostic, setPagePickerDiagnostic] = useState<MetaDiscoveryDiagnostic | null>(null);
   const [expandedDiagIds, setExpandedDiagIds] = useState<Record<string, boolean>>({});
   const [testingDiagId, setTestingDiagId] = useState<string | null>(null);
+
+  // Manual Facebook Page ID / link fallback
+  const [manualInput, setManualInput] = useState('');
+  const [manualChecking, setManualChecking] = useState(false);
+  const [manualSaving, setManualSaving] = useState(false);
+  const [manualError, setManualError] = useState('');
+  const [manualPreview, setManualPreview] = useState<{
+    previewToken: string;
+    alreadyLinked: boolean;
+    page: MetaAuthorizedPageInfo & { pageIdMasked: string };
+  } | null>(null);
+  const [dedupBusy, setDedupBusy] = useState(false);
 
   const closeMetaPagePicker = () => {
     setPagePickerAccountId(null);
@@ -458,10 +482,84 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
     }
   };
 
+  const handleManualPreview = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setManualError('');
+    setNotice('');
+    setManualPreview(null);
+    if (!manualInput.trim()) {
+      setManualError('Cole o ID numérico ou o link oficial facebook.com da Página.');
+      return;
+    }
+    setManualChecking(true);
+    try {
+      const res = await apiRequest<{
+        previewToken: string;
+        alreadyLinked: boolean;
+        page: MetaAuthorizedPageInfo & { pageIdMasked: string };
+      }>('/api/accounts/meta-manual/preview', {
+        method: 'POST',
+        body: JSON.stringify({ input: manualInput.trim() }),
+      });
+      setManualPreview(res);
+    } catch (err) {
+      setManualError(err instanceof Error ? err.message : 'Não foi possível validar essa Página na Meta.');
+    } finally {
+      setManualChecking(false);
+    }
+  };
+
+  const handleManualConfirm = async () => {
+    if (!manualPreview) return;
+    setManualError('');
+    setManualSaving(true);
+    try {
+      const res = await apiRequest<{
+        added: number;
+        updated: number;
+        dashboard: DashboardSnapshot;
+      }>('/api/accounts/meta-manual/confirm', {
+        method: 'POST',
+        body: JSON.stringify({ previewToken: manualPreview.previewToken }),
+      });
+      onUpdate(res.dashboard);
+      setNotice(
+        res.updated > 0
+          ? `Página "${manualPreview.page.pageName}" atualizada com sucesso.`
+          : `Página "${manualPreview.page.pageName}" vinculada como conta separada com sucesso.`,
+      );
+      setManualPreview(null);
+      setManualInput('');
+    } catch (err) {
+      setManualError(err instanceof Error ? err.message : 'Falha ao confirmar a Página.');
+    } finally {
+      setManualSaving(false);
+    }
+  };
+
+  const handleDeduplicateAccounts = async () => {
+    setError('');
+    setNotice('');
+    setDedupBusy(true);
+    try {
+      const res = await apiRequest<{ removedCount: number; dashboard: DashboardSnapshot }>(
+        '/api/accounts/deduplicate',
+        { method: 'POST' },
+      );
+      onUpdate(res.dashboard);
+      setNotice(`${res.removedCount} card(s) duplicado(s) consolidado(s), preservando agendamentos.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao consolidar duplicidades.');
+    } finally {
+      setDedupBusy(false);
+    }
+  };
+
   const renderPageSourceLabel = (source?: MetaAuthorizedPageInfo['source']) => {
     if (source === 'owned_page') return 'Business (própria)';
     if (source === 'client_page') return 'Página de cliente';
     if (source === 'granular_target') return 'Target granular';
+    if (source === 'manual_lookup') return 'Validada por ID/link';
     if (source === 'page_token') return 'Token da Página';
     return 'Página autorizada';
   };
@@ -511,6 +609,54 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
         <p role="alert" className="rounded-xl bg-red-50 px-4 py-3 text-sm font-medium text-red-700">
           {error}
         </p>
+      )}
+
+      {(dashboard.duplicateAccountsCount || 0) > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 p-4">
+          <div className="flex items-start gap-2.5 text-sm text-amber-900">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <p>
+              Encontramos <strong>{dashboard.duplicateAccountsCount}</strong> card(s) duplicado(s) com o
+              mesmo ID oficial. Você pode consolidar mantendo todos os posts agendados intactos.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={dedupBusy}
+            onClick={() => void handleDeduplicateAccounts()}
+            className="min-h-[44px] rounded-xl bg-[#5B21B6] px-4 text-xs font-semibold text-white hover:bg-[#4C1D95] disabled:opacity-60"
+          >
+            {dedupBusy ? 'Consolidando...' : 'Remover duplicidade'}
+          </button>
+        </div>
+      )}
+
+      {dashboard.missingMetaHandlesFromHistory && dashboard.missingMetaHandlesFromHistory.length > 0 && (
+        <div className="space-y-2 rounded-2xl border border-amber-200 bg-amber-50 p-4">
+          <p className="flex items-center gap-2 text-sm font-semibold text-amber-950">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" />
+            Conta(s) encontrada(s) no histórico mas ausente(s) nos cards atuais
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {dashboard.missingMetaHandlesFromHistory.map((m) => (
+              <div
+                key={`${m.provider}-${m.handle}`}
+                className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-white px-3 py-2 text-xs text-[#140B24]"
+              >
+                <span className="font-semibold">
+                  {PROVIDER_META[m.provider].shortName} · {m.handle}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void startConnectFlow(m.provider, { rerequest: true, includeBusiness: true })}
+                  className="min-h-[34px] rounded-lg bg-[#A3E635] px-2.5 text-xs font-bold text-[#140B24] hover:bg-[#84CC16]"
+                >
+                  Reconectar {m.handle}
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
       )}
 
       {/* Linked Accounts List */}
@@ -601,9 +747,11 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
                   </div>
 
                   {acc.externalId && (
-                    <p className="mt-2 font-mono text-[11px] text-[#584E6E]">
-                      ID oficial: {acc.externalId}
-                      {acc.pageId && acc.pageId !== acc.externalId ? ` · Página ID: ${acc.pageId}` : ''}
+                    <p className="mt-2 font-mono text-[11px] text-[#584E6E] tabular-nums">
+                      ID: {maskOfficialId(acc.externalId)}
+                      {acc.pageId && acc.pageId !== acc.externalId
+                        ? ` · Página ID: ${maskOfficialId(acc.pageId)}`
+                        : ''}
                     </p>
                   )}
 
@@ -721,6 +869,31 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
                               </p>
                             ))}
                           </div>
+                          {acc.metaDiagnostic.targetDiagnostics && acc.metaDiagnostic.targetDiagnostics.length > 0 && (
+                            <div className="mt-2 border-t border-[#E4DFEE] pt-2">
+                              <p className="mb-1 font-semibold text-[#140B24]">Targets avaliados:</p>
+                              <div className="space-y-1">
+                                {acc.metaDiagnostic.targetDiagnostics.map((td, idx) => (
+                                  <p
+                                    key={`${td.targetIdMasked}-${td.scopeOrRoute}-${idx}`}
+                                    className={
+                                      td.status === 'error'
+                                        ? 'text-red-700'
+                                        : td.status === 'pending_token'
+                                          ? 'text-amber-800'
+                                          : 'text-[#15803D]'
+                                    }
+                                  >
+                                    {td.targetIdMasked} · {td.scopeOrRoute}
+                                    {td.pageName ? ` · ${td.pageName}` : ''} · {td.status} · token:{' '}
+                                    {td.hasPageToken ? 'sim' : 'pendente'} · virou card:{' '}
+                                    {td.becameCard ? 'sim' : 'não'}
+                                    {td.error ? ` — ${td.error}` : ''}
+                                  </p>
+                                ))}
+                              </div>
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -814,6 +987,113 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
               </div>
             );
           })}
+        </div>
+      </section>
+
+      {/* Secure Manual Facebook Page ID / Link Fallback */}
+      <section className="rounded-2xl border border-[#E4DFEE] bg-white p-5">
+        <div className="flex items-start gap-3">
+          <Link2 className="mt-0.5 h-5 w-5 shrink-0 text-[#5B21B6]" />
+          <div className="min-w-0 flex-1">
+            <h3 className="text-base font-bold text-[#140B24]">Adicionar Página pelo ID ou link</h3>
+            <p className="mt-1 text-sm text-[#584E6E]">
+              Se uma Página autorizada não apareceu na lista automática, informe o ID numérico ou o
+              link oficial facebook.com. Validamos na Meta com seu acesso já conectado antes de salvar.
+            </p>
+            <form onSubmit={(e) => void handleManualPreview(e)} className="mt-3 flex flex-col gap-2 sm:flex-row">
+              <input
+                type="text"
+                value={manualInput}
+                onChange={(e) => {
+                  setManualInput(e.target.value);
+                  setManualError('');
+                }}
+                placeholder="Ex.: 123456789012345 ou https://www.facebook.com/suapagina"
+                className="min-h-[44px] flex-1 rounded-xl border border-[#C9BEE0] px-3.5 text-sm text-[#140B24] focus:border-[#5B21B6] focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={manualChecking}
+                className="min-h-[44px] shrink-0 rounded-xl bg-[#5B21B6] px-4 text-sm font-semibold text-white hover:bg-[#4C1D95] disabled:opacity-60"
+              >
+                {manualChecking ? 'Validando...' : 'Validar na Meta'}
+              </button>
+            </form>
+
+            {manualError && (
+              <p role="alert" className="mt-2.5 rounded-xl bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+                {manualError}
+              </p>
+            )}
+
+            {manualPreview && (
+              <div className="mt-3 rounded-xl border border-[#D8CEF0] bg-[#F4F2F8] p-4">
+                <div className="flex flex-wrap items-center gap-3">
+                  {manualPreview.page.avatarUrl && (
+                    <img
+                      src={manualPreview.page.avatarUrl}
+                      alt={manualPreview.page.pageName}
+                      referrerPolicy="no-referrer"
+                      className="h-11 w-11 shrink-0 rounded-full border border-[#E4DFEE] object-cover"
+                    />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-bold text-[#140B24]">
+                      {manualPreview.page.pageName}
+                    </p>
+                    <p className="font-mono text-xs text-[#584E6E] tabular-nums">
+                      {manualPreview.page.username ? `@${manualPreview.page.username} · ` : ''}
+                      ID: {manualPreview.page.pageIdMasked}
+                      {manualPreview.alreadyLinked ? ' · Já vinculada' : ' · Nova Página'}
+                    </p>
+                    {manualPreview.page.instagramBusiness?.username && (
+                      <p className="text-xs font-medium text-[#5B21B6]">
+                        Instagram ligado: @{manualPreview.page.instagramBusiness.username}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {manualPreview.page.pendingToken || !manualPreview.page.hasDedicatedPageToken ? (
+                  <div className="mt-3 space-y-2 rounded-lg bg-amber-50 p-3 text-xs text-amber-900">
+                    <p>
+                      A Página foi encontrada, mas a Meta não liberou o token de publicação desta Página.
+                      Reconecte incluindo a empresa dona dela.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void startConnectFlow('facebook', { rerequest: true, includeBusiness: true })}
+                      className="min-h-[40px] rounded-lg bg-[#A3E635] px-3.5 text-xs font-bold text-[#140B24] hover:bg-[#84CC16]"
+                    >
+                      Reconectar incluindo a empresa desta Página
+                    </button>
+                  </div>
+                ) : (
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={manualSaving}
+                      onClick={() => void handleManualConfirm()}
+                      className="min-h-[44px] rounded-xl bg-[#A3E635] px-4 text-sm font-bold text-[#140B24] hover:bg-[#84CC16] disabled:opacity-60"
+                    >
+                      {manualSaving
+                        ? 'Salvando...'
+                        : manualPreview.alreadyLinked
+                          ? 'Atualizar Página vinculada'
+                          : 'Confirmar e vincular'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setManualPreview(null)}
+                      className="min-h-[44px] rounded-xl border border-[#C9BEE0] bg-white px-4 text-sm font-semibold text-[#584E6E] hover:bg-[#FAFAFA]"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </section>
 
@@ -921,20 +1201,22 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
 
                 {pagePickerPages.map((pg) => {
                   const ig = pg.instagramBusiness;
+                  const isPendingToken = pagePickerProvider === 'facebook' && Boolean(pg.pendingToken || !pg.hasDedicatedPageToken);
                   const disabledForIg = pagePickerProvider === 'instagram' && !ig?.id;
+                  const disabled = disabledForIg || isPendingToken;
                   const alreadyLinked = isPickerPageAlreadyLinked(
                     pg,
                     pagePickerProvider,
                     pagePickerAlreadyLinkedPageIds,
                     pagePickerAlreadyLinkedIgIds,
                   );
-                  const checked = pagePickerSelectedIds.includes(pg.pageId);
+                  const checked = !disabled && pagePickerSelectedIds.includes(pg.pageId);
                   return (
                     <label
                       key={pg.pageId}
                       className={`flex items-center gap-3 rounded-xl border p-3 transition-colors ${
-                        disabledForIg
-                          ? 'cursor-not-allowed border-[#E4DFEE] bg-[#FAFAFA] opacity-60'
+                        disabled
+                          ? 'cursor-not-allowed border-[#E4DFEE] bg-[#FAFAFA] opacity-75'
                           : checked
                             ? 'cursor-pointer border-[#5B21B6] bg-[#F4F2F8]'
                             : 'cursor-pointer border-[#E4DFEE] bg-white hover:bg-[#FAFAFA]'
@@ -942,7 +1224,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
                     >
                       <input
                         type="checkbox"
-                        disabled={disabledForIg}
+                        disabled={disabled}
                         checked={checked}
                         onChange={() => togglePickerPage(pg.pageId)}
                         className="sr-only"
@@ -975,20 +1257,42 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
                               <p className="truncate text-sm font-bold text-[#140B24]">{pg.pageName}</p>
                               <span
                                 className={`shrink-0 font-mono text-[10px] font-bold uppercase ${
-                                  alreadyLinked ? 'text-[#15803D]' : 'text-[#5B21B6]'
+                                  isPendingToken
+                                    ? 'text-amber-700'
+                                    : alreadyLinked
+                                      ? 'text-[#15803D]'
+                                      : 'text-[#5B21B6]'
                                 }`}
                               >
-                                {alreadyLinked ? 'Já vinculada' : 'Nova Página'}
+                                {isPendingToken ? 'Token pendente' : alreadyLinked ? 'Já vinculada' : 'Nova Página'}
                               </span>
                             </div>
-                            <p className="truncate font-mono text-xs text-[#584E6E]">
+                            <p className="truncate font-mono text-xs text-[#584E6E] tabular-nums">
                               {pg.username ? `@${pg.username} · ` : ''}
-                              Página ID: {pg.pageId} · {renderPageSourceLabel(pg.source)}
+                              ID: {maskOfficialId(pg.pageId)} · {renderPageSourceLabel(pg.source)}
                             </p>
-                            {pg.tasks && pg.tasks.length > 0 && (
-                              <p className="truncate font-mono text-[11px] text-[#5B21B6]">
-                                Tarefas: {pg.tasks.join(', ')}
-                              </p>
+                            {isPendingToken && (
+                              <div className="mt-1.5 space-y-1.5">
+                                <p className="text-[11px] text-amber-800">
+                                  Página encontrada, mas sem token de publicação da Meta.
+                                </p>
+                                <button
+                                  type="button"
+                                  onClick={(ev) => {
+                                    ev.preventDefault();
+                                    const reconnectId = pagePickerSelectionToken ? undefined : pagePickerAccountId || undefined;
+                                    closeMetaPagePicker();
+                                    void startConnectFlow('facebook', {
+                                      rerequest: true,
+                                      includeBusiness: true,
+                                      reconnectAccountId: reconnectId,
+                                    });
+                                  }}
+                                  className="min-h-[34px] rounded-lg bg-[#A3E635] px-2.5 text-[11px] font-bold text-[#140B24] hover:bg-[#84CC16]"
+                                >
+                                  Reconectar incluindo a empresa desta Página
+                                </button>
+                              </div>
                             )}
                           </>
                         ) : (

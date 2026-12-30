@@ -35,12 +35,24 @@ export interface MetaSelectionSession {
   expiresAt: number;
 }
 
+export interface ManualMetaPreviewSession {
+  token: string;
+  userId: string;
+  page: MetaAuthorizedPage;
+  encryptedUserToken: string;
+  encryptedRefreshToken: string;
+  tokenExpiresAt: string;
+  sourceInputMasked: string;
+  expiresAt: number;
+}
+
 const STATE_TTL_MS = 10 * 60 * 1000;
 const MAX_STATE_ENTRIES = 500;
 
 const globalRef = globalThis as unknown as {
   __avatixOauthStates?: Map<string, OAuthStateEntry>;
   __avatixMetaSelections?: Map<string, MetaSelectionSession>;
+  __avatixMetaManualPreviews?: Map<string, ManualMetaPreviewSession>;
 };
 
 function getSelectionStore(): Map<string, MetaSelectionSession> {
@@ -86,6 +98,51 @@ export function getMetaSelectionSession(token: string, userId: string): MetaSele
 
 export function deleteMetaSelectionSession(token: string): void {
   getSelectionStore().delete(token);
+}
+
+function getManualPreviewStore(): Map<string, ManualMetaPreviewSession> {
+  if (!globalRef.__avatixMetaManualPreviews) {
+    globalRef.__avatixMetaManualPreviews = new Map<string, ManualMetaPreviewSession>();
+  }
+  return globalRef.__avatixMetaManualPreviews;
+}
+
+export function createManualMetaPreviewSession(
+  data: Omit<ManualMetaPreviewSession, 'token' | 'expiresAt'>,
+): ManualMetaPreviewSession {
+  const store = getManualPreviewStore();
+  const now = Date.now();
+  for (const [k, v] of store.entries()) {
+    if (v.expiresAt <= now) store.delete(k);
+  }
+  if (store.size >= 200) {
+    const first = store.keys().next().value;
+    if (first) store.delete(first);
+  }
+  const token = crypto.randomBytes(18).toString('base64url');
+  const session: ManualMetaPreviewSession = {
+    ...data,
+    token,
+    expiresAt: now + STATE_TTL_MS,
+  };
+  store.set(token, session);
+  return session;
+}
+
+export function getManualMetaPreviewSession(token: string, userId: string): ManualMetaPreviewSession | null {
+  const store = getManualPreviewStore();
+  const session = store.get(token);
+  if (!session) return null;
+  if (session.expiresAt <= Date.now()) {
+    store.delete(token);
+    return null;
+  }
+  if (session.userId !== userId) return null;
+  return session;
+}
+
+export function deleteManualMetaPreviewSession(token: string): void {
+  getManualPreviewStore().delete(token);
 }
 
 function getStateStore(): Map<string, OAuthStateEntry> {
@@ -315,7 +372,9 @@ export function buildAuthorizationUrl(params: {
       response_type: 'code',
       return_scopes: 'true',
       state,
-      ...(params.rerequest ? { auth_type: 'rerequest' } : {}),
+      ...(params.rerequest || params.includeBusiness || params.connectIntent === 'new'
+        ? { auth_type: 'rerequest' }
+        : {}),
     });
 
     if (usedConfigId) {

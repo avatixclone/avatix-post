@@ -37,7 +37,7 @@ const CLIENT_NAV_ITEMS: Array<{
   mobileLabel?: string;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
-  { id: 'upload', label: 'Upload', icon: Upload },
+  { id: 'upload', label: 'Novo lote', mobileLabel: 'Lote', icon: Upload },
   { id: 'calendar', label: 'Calendário', icon: Calendar },
   { id: 'queue', label: 'Fila', icon: ListChecks },
   { id: 'accounts', label: 'Contas', icon: Link2 },
@@ -191,6 +191,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({
               dashboard={dashboard}
               onUpdate={onUpdate}
               onGoToCalendar={() => setActiveTab('calendar')}
+              onGoToQueue={() => setActiveTab('queue')}
             />
           )}
           {activeTab === 'calendar' && (

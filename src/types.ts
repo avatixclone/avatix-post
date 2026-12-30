@@ -67,6 +67,16 @@ export interface MetaRouteDiagnostic {
   error?: string;
 }
 
+export interface MetaTargetDiagnostic {
+  targetIdMasked: string;
+  scopeOrRoute: string;
+  pageName?: string;
+  status: 'card_created' | 'already_linked' | 'pending_token' | 'error';
+  becameCard: boolean;
+  hasPageToken: boolean;
+  error?: string;
+}
+
 export interface MetaDiscoveryDiagnostic {
   checkedAt: string;
   authFlow: 'facebook_oauth_classic' | 'facebook_login_business_config' | 'instagram_login' | 'unknown';
@@ -79,6 +89,7 @@ export interface MetaDiscoveryDiagnostic {
   permissionsDeclined: string[];
   granularScopes: MetaGranularScopeDiagnostic[];
   routes: MetaRouteDiagnostic[];
+  targetDiagnostics?: MetaTargetDiagnostic[];
   totalUniquePages: number;
   pagesWithInstagram: number;
   diagnosisCode: MetaDiscoveryErrorCode;
@@ -288,9 +299,11 @@ export interface MetaAuthorizedPageInfo {
   pageName: string;
   username?: string;
   avatarUrl?: string;
-  source?: 'me_accounts' | 'owned_page' | 'client_page' | 'granular_target' | 'page_token';
+  source?: 'me_accounts' | 'owned_page' | 'client_page' | 'granular_target' | 'page_token' | 'manual_lookup';
   tasks?: string[];
   canCreateContent?: boolean;
+  hasDedicatedPageToken?: boolean;
+  pendingToken?: boolean;
   instagramBusiness?: {
     id: string;
     username?: string;
@@ -320,6 +333,13 @@ export interface DashboardSnapshot {
   mcpKeys: PublicMcpKey[];
   mcpLogs: McpAuditLogEntry[];
   scheduler: SchedulerStatusSnapshot;
+  missingMetaHandlesFromHistory?: Array<{
+    provider: 'facebook' | 'instagram';
+    handle: string;
+    displayName?: string;
+    externalId?: string;
+  }>;
+  duplicateAccountsCount?: number;
 }
 
 export interface AdminSnapshot {

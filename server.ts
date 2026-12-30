@@ -39,17 +39,26 @@ import {
 import {
   buildAuthorizationUrl,
   consumeOAuthState,
+  createManualMetaPreviewSession,
   createMetaSelectionSession,
+  deleteManualMetaPreviewSession,
   deleteMetaSelectionSession,
   exchangeCodeForTokens,
   exchangeGoogleLoginCode,
   getAppBaseUrl,
   getCallbackUrl,
+  getManualMetaPreviewSession,
   getMetaSelectionSession,
   getProviderEnv,
   refreshProviderToken,
 } from './server/oauth.ts';
-import { fetchAccountProfile, fetchMetaAuthorizedPages, getCachedSignedMedia } from './server/socialApi.ts';
+import {
+  fetchAccountProfile,
+  fetchMetaAuthorizedPages,
+  getCachedSignedMedia,
+  lookupManualMetaPageByInput,
+  maskMetaTargetId,
+} from './server/socialApi.ts';
 import {
   ADMIN_EMAIL,
   APP_TIMEZONE,
@@ -318,11 +327,53 @@ function buildDashboardSnapshot(user: StoredUser, req?: Request): DashboardSnaps
       : Boolean(process.env.ASAAS_SANDBOX_API_KEY?.trim() || process.env.ASAAS_API_KEY?.trim());
   const usage = computeUsageBreakdown(user.id);
 
+  const userAccounts = db.accounts.filter((a) => a.userId === user.id);
+  const activeAccounts = userAccounts.filter((a) => a.status !== 'revoked');
+
+  // Detect duplicate non-revoked accounts sharing exact provider + official externalId
+  const seenKeys = new Set<string>();
+  let duplicateAccountsCount = 0;
+  for (const a of activeAccounts) {
+    const ext = String(a.externalId || '').trim();
+    if (!ext) continue;
+    const key = `${a.provider}::${ext}`;
+    if (seenKeys.has(key)) duplicateAccountsCount += 1;
+    else seenKeys.add(key);
+  }
+
+  // Detect Meta @handles present in post history that are missing from active accounts (e.g. @avatix_ia regression)
+  const activeMetaHandles = new Set(
+    activeAccounts
+      .filter((a) => a.provider === 'facebook' || a.provider === 'instagram')
+      .flatMap((a) => [a.handle, a.igUsername ? `@${a.igUsername}` : ''])
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const missingMap = new Map<
+    string,
+    { provider: 'facebook' | 'instagram'; handle: string; displayName?: string; externalId?: string }
+  >();
+  for (const post of userPosts) {
+    for (const r of post.results || []) {
+      if (r.provider !== 'facebook' && r.provider !== 'instagram') continue;
+      const cleanHandle = String(r.handle || '').trim();
+      if (!cleanHandle.startsWith('@')) continue;
+      const key = `${r.provider}::${cleanHandle.toLowerCase()}`;
+      if (activeMetaHandles.has(cleanHandle.toLowerCase()) || missingMap.has(key)) continue;
+      missingMap.set(key, {
+        provider: r.provider,
+        handle: cleanHandle,
+        displayName: r.displayName,
+        externalId: undefined,
+      });
+    }
+  }
+
   return {
     user: toPublicUser(user),
     plan,
     plans: db.plans,
-    accounts: db.accounts.filter((a) => a.userId === user.id).map(toPublicAccount),
+    accounts: userAccounts.map(toPublicAccount),
     media: userMedia.map(toPublicMedia),
     posts: userPosts.map((p) => toPublicPost(p, mediaMap)),
     hashtags: db.hashtags.filter((h) => h.userId === user.id).map(({ id, name, tags }) => ({ id, name, tags })),
@@ -346,6 +397,8 @@ function buildDashboardSnapshot(user: StoredUser, req?: Request): DashboardSnaps
       .filter((l) => l.userId === user.id)
       .slice(0, 60),
     scheduler: getSchedulerStatusSnapshot(user.id),
+    missingMetaHandlesFromHistory: Array.from(missingMap.values()).slice(0, 12),
+    duplicateAccountsCount,
   };
 }
 
@@ -924,16 +977,6 @@ async function bootstrapServer() {
       });
       const prof = tokens.profile;
 
-      const isIncompleteMetaAccount = (a: StoredAccount) =>
-        (a.provider === 'facebook' || a.provider === 'instagram') &&
-        (!a.pageId ||
-          !a.externalId ||
-          a.accountType === 'personal' ||
-          a.handle === 'Sem Página selecionada' ||
-          a.handle === 'Selecione sua Página' ||
-          a.handle === 'Selecione o Instagram da Página' ||
-          a.handle.includes('sem vínculo'));
-
       const encryptedAccess = encryptString(tokens.accessToken);
       const encryptedRefresh = encryptString(tokens.refreshToken);
       const tokenExpiresIso = new Date(now.getTime() + tokens.expiresInSec * 1000).toISOString();
@@ -1026,21 +1069,46 @@ async function bootstrapServer() {
       } else {
         existing = db.accounts.find((a) => {
           if (a.userId !== entry.userId || a.provider !== entry.provider || a.status === 'revoked') return false;
-          if (prof.externalId && a.externalId === prof.externalId) return true;
-          if (prof.pageId && a.pageId === prof.pageId) return true;
-          if (!a.externalId && a.handle === `@${entry.provider}_oauth`) return true;
-          if (
-            (entry.provider === 'facebook' || entry.provider === 'instagram') &&
-            isIncompleteMetaAccount(a)
-          ) {
-            return true;
+          // STRICT IDENTITY: Meta accounts are matched strictly by provider + official externalId (or pageId for Facebook).
+          // NEVER match an unrelated incomplete/existing card on connectIntent === 'new'!
+          if (entry.provider === 'facebook') {
+            if (prof.pageId && a.pageId === prof.pageId) return true;
+            if (prof.externalId && a.externalId === prof.externalId) return true;
+            return false;
           }
+          if (entry.provider === 'instagram') {
+            if (prof.externalId && (a.externalId === prof.externalId || a.igUserId === prof.externalId)) return true;
+            return false;
+          }
+          if (prof.externalId && a.externalId === prof.externalId) return true;
+          if (!a.externalId && a.handle === `@${entry.provider}_oauth`) return true;
           if (entry.provider === 'linkedin' && a.accountType !== 'page') {
             return true;
           }
           return false;
         });
       }
+
+      const markTargetDiagOutcome = (
+        diag: typeof prof.metaDiagnostic,
+        pageId?: string,
+        outcomeStatus: 'card_created' | 'already_linked' = 'card_created',
+      ): typeof prof.metaDiagnostic => {
+        if (!diag?.targetDiagnostics || !pageId) return diag;
+        const masked = maskMetaTargetId(pageId);
+        return {
+          ...diag,
+          targetDiagnostics: diag.targetDiagnostics.map((td) =>
+            td.targetIdMasked === masked
+              ? {
+                  ...td,
+                  status: td.hasPageToken ? outcomeStatus : ('pending_token' as const),
+                  becameCard: td.hasPageToken,
+                }
+              : td,
+          ),
+        };
+      };
 
       if (existing) {
         if (reconnectTarget && prof.requiresPageSelection) {
@@ -1083,7 +1151,7 @@ async function bootstrapServer() {
         existing.igAvatarUrl = prof.igAvatarUrl;
         existing.metaTasks = prof.metaTasks;
         existing.metaPermissions = prof.metaPermissions;
-        existing.metaDiagnostic = prof.metaDiagnostic;
+        existing.metaDiagnostic = markTargetDiagOutcome(prof.metaDiagnostic, prof.pageId, 'already_linked');
         existing.profileFetchError = prof.profileFetchError;
         existing.status = 'active';
         existing.mode = 'oauth';
@@ -1148,7 +1216,7 @@ async function bootstrapServer() {
         igAvatarUrl: prof.igAvatarUrl,
         metaTasks: prof.metaTasks,
         metaPermissions: prof.metaPermissions,
-        metaDiagnostic: prof.metaDiagnostic,
+        metaDiagnostic: markTargetDiagOutcome(prof.metaDiagnostic, prof.pageId, 'card_created'),
         profileFetchError: prof.profileFetchError,
         status: 'active',
         mode: 'oauth',
@@ -1318,6 +1386,17 @@ async function bootstrapServer() {
       return;
     }
 
+    if (session.provider === 'facebook') {
+      const pendingPages = chosenPages.filter((p) => p.pendingToken || !p.hasDedicatedPageToken || !p.pageAccessToken);
+      if (pendingPages.length > 0 && pendingPages.length === chosenPages.length) {
+        res.status(400).json({
+          error: `A Página "${pendingPages[0].pageName}" foi encontrada, mas a Meta não liberou o token de publicação. Clique em "Reconectar incluindo a empresa desta Página".`,
+        });
+        return;
+      }
+      chosenPages = chosenPages.filter((p) => !p.pendingToken && Boolean(p.hasDedicatedPageToken) && Boolean(p.pageAccessToken));
+    }
+
     const db = getDb();
     const plan = getUserPlan(user);
     const nowIso = new Date().toISOString();
@@ -1331,8 +1410,9 @@ async function bootstrapServer() {
           a.userId === user.id &&
           a.provider === session.provider &&
           a.status !== 'revoked' &&
-          (a.pageId === page.pageId ||
-            (session.provider === 'instagram' && ig?.id && (a.externalId === ig.id || a.igUserId === ig.id))),
+          (session.provider === 'facebook'
+            ? a.pageId === page.pageId || a.externalId === page.pageId
+            : Boolean(ig?.id && (a.externalId === ig.id || a.igUserId === ig.id))),
       );
 
       if (existingCard) {
@@ -1865,15 +1945,30 @@ async function bootstrapServer() {
       target.lastCheckedAt = nowIso;
     };
 
-    const accountNeedsPage = !account.pageId || account.accountType === 'personal';
-    const matchingPageForOrigin = chosenPages.find((p) => p.pageId === account.pageId);
-    const firstForOrigin = matchingPageForOrigin || (accountNeedsPage ? chosenPages[0] : undefined);
+    // STRICT IDENTITY GUARD: Never overwrite an existing valid Instagram (e.g. @avatix_ia)
+    // or Facebook Page (e.g. Avatix) with a different official ID!
+    const matchingPageForOrigin = chosenPages.find((p) =>
+      account.provider === 'facebook'
+        ? account.pageId === p.pageId || account.externalId === p.pageId
+        : Boolean(p.instagramBusiness?.id && (account.externalId === p.instagramBusiness.id || account.igUserId === p.instagramBusiness.id)),
+    );
+    const originIsUnbound =
+      account.provider === 'facebook'
+        ? !account.pageId && !account.externalId
+        : !account.externalId;
+    const firstForOrigin = matchingPageForOrigin || (originIsUnbound ? chosenPages[0] : undefined);
     const remainingPages = firstForOrigin
       ? chosenPages.filter((p) => p.pageId !== firstForOrigin.pageId)
       : chosenPages;
 
     let updatedCount = 0;
     if (firstForOrigin) {
+      if (account.provider === 'facebook' && (firstForOrigin.pendingToken || !firstForOrigin.pageAccessToken)) {
+        res.status(400).json({
+          error: `A Página "${firstForOrigin.pageName}" está sem token de publicação da Meta. Clique em "Reconectar incluindo a empresa desta Página".`,
+        });
+        return;
+      }
       applyPageToAccount(account, firstForOrigin);
       await persistAccountToFirestore(req.firebaseIdToken, account, false);
       updatedCount += 1;
@@ -1882,13 +1977,21 @@ async function bootstrapServer() {
     let addedCount = 0;
     const plan = getUserPlan(user);
     for (const extraPage of remainingPages) {
+      if (account.provider === 'facebook' && (extraPage.pendingToken || !extraPage.pageAccessToken)) {
+        continue;
+      }
       const alreadyLinked = db.accounts.find(
         (a) =>
           a.userId === user.id &&
           a.provider === account.provider &&
           a.status !== 'revoked' &&
-          (a.pageId === extraPage.pageId ||
-            (account.provider === 'instagram' && a.externalId === extraPage.instagramBusiness?.id)),
+          (account.provider === 'facebook'
+            ? a.pageId === extraPage.pageId || a.externalId === extraPage.pageId
+            : Boolean(
+                extraPage.instagramBusiness?.id &&
+                  (a.externalId === extraPage.instagramBusiness.id ||
+                    a.igUserId === extraPage.instagramBusiness.id),
+              )),
       );
       if (alreadyLinked) {
         applyPageToAccount(alreadyLinked, extraPage);
@@ -1972,6 +2075,280 @@ async function bootstrapServer() {
       refreshedProfile: outcome.refreshedProfile,
       dashboard: buildDashboardSnapshot(user, req),
     });
+  });
+
+  // ---- Secure Manual Facebook Page ID/Link Fallback ----
+  app.post('/api/accounts/meta-manual/preview', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const rawInput = String(req.body?.input || '').trim();
+    if (!rawInput) {
+      res.status(400).json({ error: 'Informe o ID numérico ou o link oficial da Página do Facebook.' });
+      return;
+    }
+    const db = getDb();
+    const metaAccounts = db.accounts
+      .filter(
+        (a) =>
+          a.userId === user.id &&
+          (a.provider === 'facebook' || a.provider === 'instagram') &&
+          a.status !== 'revoked' &&
+          Boolean(a.encryptedAccessToken),
+      )
+      .sort((a, b) => (Date.parse(b.lastCheckedAt || '') || 0) - (Date.parse(a.lastCheckedAt || '') || 0));
+
+    if (metaAccounts.length === 0) {
+      res.status(400).json({
+        error: 'Conecte ao menos uma conta Facebook ou Instagram via OAuth antes de validar uma Página pelo ID/link.',
+      });
+      return;
+    }
+
+    const { decryptString } = await import('./server/crypto.ts');
+    const tokenPairs: Array<{ token: string; acc: StoredAccount }> = [];
+    for (const acc of metaAccounts) {
+      try {
+        const tok = decryptString(acc.encryptedAccessToken);
+        if (tok && !tokenPairs.some((tp) => tp.token === tok)) {
+          tokenPairs.push({ token: tok, acc });
+        }
+      } catch {
+        // skip unreadable token
+      }
+    }
+
+    const lookup = await lookupManualMetaPageByInput(
+      rawInput,
+      tokenPairs.map((tp) => tp.token),
+    );
+    if (!lookup.ok || !lookup.page) {
+      res.status(400).json({
+        error: lookup.error || 'Não foi possível validar essa Página na API oficial da Meta.',
+      });
+      return;
+    }
+
+    const matchedSource = tokenPairs.find((tp) => tp.token === lookup.tokenUsed)?.acc || metaAccounts[0];
+    const previewSession = createManualMetaPreviewSession({
+      userId: user.id,
+      page: lookup.page,
+      encryptedUserToken: matchedSource.encryptedAccessToken,
+      encryptedRefreshToken: matchedSource.encryptedRefreshToken,
+      tokenExpiresAt: matchedSource.tokenExpiresAt,
+      sourceInputMasked: lookup.identifierMasked || maskMetaTargetId(lookup.page.pageId),
+    });
+
+    const alreadyLinked = db.accounts.some(
+      (a) =>
+        a.userId === user.id &&
+        a.provider === 'facebook' &&
+        a.status !== 'revoked' &&
+        (a.pageId === lookup.page!.pageId || a.externalId === lookup.page!.pageId),
+    );
+
+    const { pageAccessToken: _omit, ...publicPage } = lookup.page;
+    res.json({
+      previewToken: previewSession.token,
+      alreadyLinked,
+      page: {
+        ...publicPage,
+        pageIdMasked: maskMetaTargetId(lookup.page.pageId),
+      },
+    });
+  });
+
+  app.post('/api/accounts/meta-manual/confirm', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const previewToken = String(req.body?.previewToken || '').trim();
+    const session = getManualMetaPreviewSession(previewToken, user.id);
+    if (!session) {
+      res.status(404).json({ error: 'Prévia expirada. Valide novamente o ID ou link da Página.' });
+      return;
+    }
+    const page = session.page;
+    if (page.pendingToken || !page.hasDedicatedPageToken || !page.pageAccessToken) {
+      res.status(400).json({
+        error: `A Página "${page.pageName}" foi encontrada, mas a Meta não liberou o token de publicação. Clique em "Reconectar incluindo a empresa desta Página".`,
+      });
+      return;
+    }
+
+    const db = getDb();
+    const nowIso = new Date().toISOString();
+    const existing = db.accounts.find(
+      (a) =>
+        a.userId === user.id &&
+        a.provider === 'facebook' &&
+        a.status !== 'revoked' &&
+        (a.pageId === page.pageId || a.externalId === page.pageId),
+    );
+
+    if (existing) {
+      existing.displayName = page.pageName;
+      existing.handle = page.username ? `@${page.username}` : page.pageName;
+      existing.externalId = page.pageId;
+      existing.pageId = page.pageId;
+      existing.linkedPageName = page.pageName;
+      existing.avatarUrl = page.avatarUrl || existing.avatarUrl;
+      existing.accountType = 'page';
+      existing.igUserId = page.instagramBusiness?.id || existing.igUserId;
+      existing.igUsername = page.instagramBusiness?.username || existing.igUsername;
+      existing.igDisplayName = page.instagramBusiness?.name || existing.igDisplayName;
+      existing.igAvatarUrl = page.instagramBusiness?.avatarUrl || existing.igAvatarUrl;
+      existing.encryptedAccessToken = session.encryptedUserToken;
+      existing.encryptedRefreshToken = session.encryptedRefreshToken;
+      existing.encryptedPageAccessToken = encryptString(page.pageAccessToken);
+      existing.tokenExpiresAt = session.tokenExpiresAt;
+      existing.profileFetchError = undefined;
+      existing.status = 'active';
+      existing.lastCheckedAt = nowIso;
+      await persistAccountToFirestore(req.firebaseIdToken, existing, false);
+      deleteManualMetaPreviewSession(previewToken);
+      addAuditLog('meta_manual_page_updated', `Página Facebook "${page.pageName}" atualizada após validação manual.`, user.id);
+      saveDb();
+      res.json({ updated: 1, added: 0, dashboard: buildDashboardSnapshot(user, req) });
+      return;
+    }
+
+    const plan = getUserPlan(user);
+    const activeSocialCount = db.accounts.filter(
+      (a) => a.userId === user.id && a.provider !== 'google_drive' && a.status !== 'revoked',
+    ).length;
+    if (activeSocialCount >= plan.maxAccounts) {
+      res.status(403).json({
+        error: `Seu plano ${plan.name} permite até ${plan.maxAccounts} conta(s) vinculada(s). Faça upgrade ou desvincule uma conta antiga.`,
+      });
+      return;
+    }
+
+    const newAcc: StoredAccount = {
+      id: newId('acc'),
+      userId: user.id,
+      provider: 'facebook',
+      handle: page.username ? `@${page.username}` : page.pageName,
+      displayName: page.pageName,
+      externalId: page.pageId,
+      avatarUrl: page.avatarUrl,
+      accountType: 'page',
+      pageId: page.pageId,
+      linkedPageName: page.pageName,
+      igUserId: page.instagramBusiness?.id,
+      igUsername: page.instagramBusiness?.username,
+      igDisplayName: page.instagramBusiness?.name,
+      igAvatarUrl: page.instagramBusiness?.avatarUrl,
+      status: 'active',
+      mode: 'oauth',
+      encryptedAccessToken: session.encryptedUserToken,
+      encryptedRefreshToken: session.encryptedRefreshToken,
+      encryptedPageAccessToken: encryptString(page.pageAccessToken),
+      tokenExpiresAt: session.tokenExpiresAt,
+      rateLimitRemaining: PROVIDER_META.facebook.rateLimitPerDay,
+      lastCheckedAt: nowIso,
+      createdAt: nowIso,
+      metaDiagnostic: {
+        checkedAt: nowIso,
+        authFlow: 'facebook_oauth_classic',
+        permissionsGranted: [],
+        permissionsDeclined: [],
+        granularScopes: [],
+        routes: [{ route: 'manual_lookup', count: 1, status: 'ok' }],
+        targetDiagnostics: [
+          {
+            targetIdMasked: maskMetaTargetId(page.pageId),
+            scopeOrRoute: 'manual_lookup',
+            pageName: page.pageName,
+            status: 'card_created',
+            becameCard: true,
+            hasPageToken: true,
+          },
+        ],
+        totalUniquePages: 1,
+        pagesWithInstagram: page.instagramBusiness?.id ? 1 : 0,
+        diagnosisCode: 'OK',
+        diagnosisSummary: `Página "${page.pageName}" validada manualmente na Meta e pronta para publicar.`,
+        recommendedAction: 'none',
+      },
+    };
+    await persistAccountToFirestore(req.firebaseIdToken, newAcc, true);
+    db.accounts.push(newAcc);
+    deleteManualMetaPreviewSession(previewToken);
+    addAuditLog('meta_manual_page_added', `Página Facebook "${page.pageName}" vinculada após validação manual.`, user.id);
+    saveDb();
+    res.status(201).json({ updated: 0, added: 1, dashboard: buildDashboardSnapshot(user, req) });
+  });
+
+  // ---- Safe deduplication preserving scheduled posts ----
+  app.post('/api/accounts/deduplicate', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const userAccounts = db.accounts.filter((a) => a.userId === user.id && a.status !== 'revoked');
+    const score = (a: StoredAccount): number => {
+      let s = 0;
+      if (a.status === 'active') s += 100;
+      if (a.pageId) s += 20;
+      if (a.linkedPageName) s += 15;
+      if (a.encryptedPageAccessToken) s += 30;
+      if (!a.profileFetchError) s += 10;
+      if (a.handle?.startsWith('@')) s += 5;
+      return s;
+    };
+
+    const grouped = new Map<string, StoredAccount[]>();
+    for (const acc of userAccounts) {
+      const ext = String(acc.externalId || '').trim();
+      if (!ext) continue;
+      const key = `${acc.provider}::${ext}`;
+      const list = grouped.get(key) || [];
+      list.push(acc);
+      grouped.set(key, list);
+    }
+
+    let removedCount = 0;
+    const remap = new Map<string, string>();
+    for (const list of grouped.values()) {
+      if (list.length <= 1) continue;
+      list.sort((a, b) => {
+        const diff = score(b) - score(a);
+        if (diff !== 0) return diff;
+        return (Date.parse(b.lastCheckedAt || '') || 0) - (Date.parse(a.lastCheckedAt || '') || 0);
+      });
+      const keeper = list[0];
+      for (const dup of list.slice(1)) {
+        remap.set(dup.id, keeper.id);
+        await deleteAccountFromFirestore(req.firebaseIdToken, user.id, dup.id);
+        db.accounts = db.accounts.filter((a) => a.id !== dup.id);
+        removedCount += 1;
+      }
+    }
+
+    if (remap.size > 0) {
+      for (const post of db.posts) {
+        if (post.userId !== user.id) continue;
+        let changed = false;
+        const nextIds = Array.from(
+          new Set(
+            post.accountIds.map((id) => {
+              const target = remap.get(id);
+              if (target) {
+                changed = true;
+                return target;
+              }
+              return id;
+            }),
+          ),
+        );
+        if (changed) {
+          post.accountIds = nextIds;
+          post.updatedAt = new Date().toISOString();
+          if (post.status !== 'published') {
+            await persistPostToFirestore(req.firebaseIdToken, post, false);
+          }
+        }
+      }
+      addAuditLog('accounts_deduplicated', `${removedCount} card(s) duplicado(s) consolidado(s) preservando agendamentos.`, user.id);
+      saveDb();
+    }
+
+    res.json({ removedCount, dashboard: buildDashboardSnapshot(user, req) });
   });
 
   app.post('/api/accounts/:id/simulate-expiry', requireAuth, async (req: AuthedRequest, res) => {
@@ -2443,6 +2820,15 @@ async function bootstrapServer() {
           )
         : [];
 
+      const safeNetworkCaptions: Record<string, string> = {};
+      if (typeof raw?.networkCaptions === 'object' && raw.networkCaptions && !Array.isArray(raw.networkCaptions)) {
+        for (const [k, v] of Object.entries(raw.networkCaptions as Record<string, unknown>).slice(0, 10)) {
+          if (typeof v === 'string' && v.trim()) {
+            safeNetworkCaptions[String(k).slice(0, 40)] = v.slice(0, 2200);
+          }
+        }
+      }
+
       const post: StoredPost = {
         id: newId('post'),
         userId: user.id,
@@ -2450,7 +2836,7 @@ async function bootstrapServer() {
         status: validAccountIds.length > 0 ? 'scheduled' : 'draft',
         scheduledAt,
         baseCaption: String(raw?.baseCaption || '').slice(0, 2200),
-        networkCaptions: typeof raw?.networkCaptions === 'object' && raw.networkCaptions ? raw.networkCaptions : {},
+        networkCaptions: safeNetworkCaptions,
         accountIds: validAccountIds,
         aiGenerated: Boolean(raw?.aiGenerated),
         hashtags: Array.isArray(raw?.hashtags) ? raw.hashtags.map(String).slice(0, 30) : [],
