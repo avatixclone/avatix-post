@@ -28,8 +28,24 @@ export interface Plan {
   maxAccounts: number;
   maxPostsPerMonth: number;
   maxStorageMb: number;
+  maxFileSizeMb?: number;
   features: string[];
   isDemo: boolean;
+}
+
+export interface UploadLimits {
+  maxFileSizeMb: number;
+  maxFileSizeBytes: number;
+  maxVideoDurationSec: number;
+  chunkSizeBytes: number;
+  maxFilesPerBatch: number;
+  allowedImageMimes: string[];
+  allowedVideoMimes: string[];
+  allowedExtensions: string[];
+  storageLimitBytes: number;
+  storageUsedBytes: number;
+  storageRemainingBytes: number;
+  storageLocationLabel: string;
 }
 
 export interface PublicUser {
@@ -321,6 +337,7 @@ export interface DashboardSnapshot {
   posts: PublicPost[];
   hashtags: SavedHashtagGroup[];
   storage: StorageSummary;
+  uploadLimits?: UploadLimits;
   usage: UsageBreakdown;
   payments: PublicPayment[];
   oauthStatus: Record<SocialProvider, { configured: boolean; approvalRequired: boolean }>;

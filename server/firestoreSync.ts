@@ -12,6 +12,7 @@ import {
   storageDeleteObject,
   storageDownloadEncrypted,
   storageUploadEncrypted,
+  storageUploadEncryptedStream,
 } from './firestoreRest.ts';
 import {
   ADMIN_EMAIL,
@@ -597,6 +598,7 @@ export async function persistMediaToFirestore(
   idToken: string | undefined,
   media: StoredMedia,
   encryptedOriginalBuffer?: Buffer,
+  encryptedFileAbsPath?: string,
 ): Promise<void> {
   if (!idToken) return;
   let storageMode: 'gcs' | 'firestore_chunks' | 'none' = media.storageMode || 'none';
@@ -621,6 +623,20 @@ export async function persistMediaToFirestore(
     media.storageMode = storageMode;
     media.storageObjectPath = storageObjectPath;
     media.chunkCount = chunkCount;
+    media.hasOriginalFile = true;
+  } else if (encryptedFileAbsPath) {
+    const objectPath = `users/${media.userId}/media/${media.id}.enc`;
+    const uploadedToGcs = await storageUploadEncryptedStream(idToken, objectPath, encryptedFileAbsPath);
+    if (uploadedToGcs) {
+      storageMode = 'gcs';
+      storageObjectPath = objectPath;
+    } else {
+      // Large file stays encrypted on persistent disk (AES-256-GCM) until published
+      storageMode = 'none';
+    }
+    media.storageMode = storageMode;
+    media.storageObjectPath = storageObjectPath;
+    media.chunkCount = 0;
     media.hasOriginalFile = true;
   }
 

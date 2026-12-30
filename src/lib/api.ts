@@ -46,6 +46,48 @@ export async function getBearerToken(): Promise<string | null> {
   return getAuthToken();
 }
 
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function mapHttpStatusToMessage(status: number, context = 'enviar dados'): string {
+  if (status === 401) {
+    return 'Sua sessão expirou. Faça login novamente para continuar.';
+  }
+  if (status === 403) {
+    return 'Acesso negado ou limite do plano atingido.';
+  }
+  if (status === 408 || status === 504) {
+    return `O tempo limite esgotou ao ${context}. Verifique sua internet e tente novamente.`;
+  }
+  if (status === 413) {
+    return 'Arquivo grande demais para o limite permitido por requisição. Para vídeos grandes, o envio em partes é obrigatório.';
+  }
+  if (status === 415) {
+    return 'Formato de arquivo não aceito. Envie JPG, PNG, WEBP, GIF, MP4, MOV ou WEBM.';
+  }
+  if (status === 429) {
+    return 'Muitas solicitações ao mesmo tempo. Aguarde alguns segundos e tente novamente.';
+  }
+  if (status === 507) {
+    return 'Armazenamento temporário cheio no servidor.';
+  }
+  if (status === 502 || status === 503) {
+    return 'Servidor ocupado ou reiniciando no momento. Aguarde alguns segundos e tente novamente.';
+  }
+  if (status >= 500) {
+    return `Falha interna no servidor (código ${status}) ao ${context}. Tente novamente em instantes.`;
+  }
+  return `Falha na solicitação (código ${status}) ao ${context}.`;
+}
+
 export async function apiRequest<T>(
   path: string,
   options: RequestInit = {},
@@ -64,21 +106,43 @@ export async function apiRequest<T>(
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(path, {
-    ...options,
-    headers,
-    credentials: 'include',
-  });
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      ...options,
+      headers,
+      credentials: 'include',
+    });
+  } catch (networkErr) {
+    const isAbort = networkErr instanceof DOMException && networkErr.name === 'AbortError';
+    if (isAbort) {
+      throw new ApiError('Operação cancelada ou tempo limite atingido.', 0, 'ABORTED');
+    }
+    throw new ApiError(
+      'Conexão com o servidor caiu. Verifique sua internet e tente novamente.',
+      0,
+      'NETWORK_ERROR',
+    );
+  }
 
   if (!res.ok) {
-    let message = 'Erro ao comunicar com o servidor.';
+    let message = mapHttpStatusToMessage(res.status);
+    let code: string | undefined;
     try {
-      const data = (await res.json()) as { error?: string };
-      if (data.error) message = data.error;
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        const data = (await res.json()) as { error?: string; code?: string };
+        if (data.error) message = data.error;
+        if (data.code) code = data.code;
+      } else {
+        // Non-JSON response (e.g., proxy 413 HTML page or 502 gateway page)
+        await res.text().catch(() => '');
+        message = mapHttpStatusToMessage(res.status);
+      }
     } catch {
-      // ignore
+      message = mapHttpStatusToMessage(res.status);
     }
-    throw new Error(message);
+    throw new ApiError(message, res.status, code);
   }
 
   if (res.status === 204) {
@@ -205,11 +269,25 @@ function classifyAspectRatio(width: number, height: number): {
     : { label: `Horizontal (${width}×${height})`, isVertical916: false };
 }
 
+function inferMediaKind(file: File): { kind: 'image' | 'video' | 'unknown'; mimeType: string } {
+  const mime = (file.type || '').split(';')[0].trim().toLowerCase();
+  if (mime.startsWith('image/')) return { kind: 'image', mimeType: mime };
+  if (mime.startsWith('video/')) return { kind: 'video', mimeType: mime };
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  const imgMap: Record<string, string> = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif' };
+  const vidMap: Record<string, string> = { mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm' };
+  if (imgMap[ext]) return { kind: 'image', mimeType: imgMap[ext] };
+  if (vidMap[ext]) return { kind: 'video', mimeType: vidMap[ext] };
+  return { kind: 'unknown', mimeType: mime };
+}
+
 export async function inspectAndThumbnailFile(file: File): Promise<MediaInspectResult> {
+  const { kind, mimeType } = inferMediaKind(file);
   return new Promise((resolve) => {
     const MAX = 360;
     const objectUrl = URL.createObjectURL(file);
     let settled = false;
+    let capturedMeta: Partial<MediaInspectResult> = {};
 
     const finish = (result: MediaInspectResult) => {
       if (settled) return;
@@ -219,10 +297,15 @@ export async function inspectAndThumbnailFile(file: File): Promise<MediaInspectR
     };
 
     const timer = setTimeout(() => {
-      finish({ thumb: '', error: 'Tempo esgotado ao ler o arquivo.' });
-    }, 8000);
+      // For large videos (42–100 MB+), allow upload even if browser thumbnail timed out
+      if (kind === 'video') {
+        finish({ thumb: '', ...capturedMeta });
+      } else {
+        finish({ thumb: '', error: 'Tempo esgotado ao ler o arquivo.' });
+      }
+    }, kind === 'video' ? 15000 : 8000);
 
-    if (file.type.startsWith('image/')) {
+    if (kind === 'image') {
       const img = new Image();
       img.onload = () => {
         clearTimeout(timer);
@@ -253,52 +336,88 @@ export async function inspectAndThumbnailFile(file: File): Promise<MediaInspectR
       return;
     }
 
-    if (file.type.startsWith('video/')) {
+    if (kind === 'video') {
       const video = document.createElement('video');
       video.muted = true;
       video.playsInline = true;
       video.preload = 'metadata';
+
+      const captureVideoMeta = () => {
+        const w = video.videoWidth || undefined;
+        const h = video.videoHeight || undefined;
+        const dur =
+          Number.isFinite(video.duration) && video.duration > 0
+            ? Math.round(video.duration * 10) / 10
+            : undefined;
+        const ar = w && h ? classifyAspectRatio(w, h) : undefined;
+        capturedMeta = {
+          width: w,
+          height: h,
+          durationSec: dur,
+          aspectRatioLabel: ar?.label,
+          isVertical916: ar?.isVertical916,
+        };
+      };
+
+      video.onloadedmetadata = () => {
+        captureVideoMeta();
+        try {
+          video.currentTime = Math.min(0.5, (video.duration || 0) * 0.1 || 0);
+        } catch {
+          clearTimeout(timer);
+          finish({ thumb: '', ...capturedMeta });
+        }
+      };
       video.onloadeddata = () => {
-        video.currentTime = Math.min(0.5, video.duration || 0);
+        captureVideoMeta();
+        try {
+          video.currentTime = Math.min(0.5, video.duration || 0);
+        } catch {
+          clearTimeout(timer);
+          finish({ thumb: '', ...capturedMeta });
+        }
       };
       video.onseeked = () => {
         clearTimeout(timer);
-        const ar = classifyAspectRatio(video.videoWidth, video.videoHeight);
-        const scale = Math.min(1, MAX / Math.max(video.videoWidth || 1, video.videoHeight || 1));
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.round((video.videoWidth || 320) * scale));
-        canvas.height = Math.max(1, Math.round((video.videoHeight || 240) * scale));
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
+        captureVideoMeta();
+        try {
+          const w = video.videoWidth || 320;
+          const h = video.videoHeight || 240;
+          const scale = Math.min(1, MAX / Math.max(w, h));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(w * scale));
+          canvas.height = Math.max(1, Math.round(h * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            finish({ thumb: '', ...capturedMeta });
+            return;
+          }
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
           finish({
-            thumb: '',
-            width: video.videoWidth,
-            height: video.videoHeight,
-            durationSec: Number.isFinite(video.duration) ? Math.round(video.duration) : undefined,
-            aspectRatioLabel: ar.label,
-            isVertical916: ar.isVertical916,
+            thumb: canvas.toDataURL('image/jpeg', 0.72),
+            ...capturedMeta,
           });
-          return;
+        } catch {
+          finish({ thumb: '', ...capturedMeta });
         }
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        finish({
-          thumb: canvas.toDataURL('image/jpeg', 0.72),
-          width: video.videoWidth,
-          height: video.videoHeight,
-          durationSec: Number.isFinite(video.duration) ? Math.round(video.duration) : undefined,
-          aspectRatioLabel: ar.label,
-          isVertical916: ar.isVertical916,
-        });
       };
       video.onerror = () => {
         clearTimeout(timer);
-        finish({ thumb: '', error: 'Vídeo não pôde ser lido. Prefira MP4 (H.264) ou WEBM.' });
+        // Allow valid .mp4/.mov/.webm through even if codec preview fails on this browser
+        if (mimeType === 'video/mp4' || mimeType === 'video/quicktime' || mimeType === 'video/webm') {
+          finish({ thumb: '', ...capturedMeta });
+        } else {
+          finish({ thumb: '', error: 'Vídeo não pôde ser lido. Prefira MP4 (H.264), MOV ou WEBM.' });
+        }
       };
       video.src = objectUrl;
       return;
     }
 
     clearTimeout(timer);
-    finish({ thumb: '', error: `Formato não suportado (${file.type || 'desconhecido'}).` });
+    finish({
+      thumb: '',
+      error: `Formato não aceito (${file.type || file.name.split('.').pop() || 'desconhecido'}). Envie JPG, PNG, WEBP, GIF, MP4, MOV ou WEBM.`,
+    });
   });
 }

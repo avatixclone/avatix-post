@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
@@ -10,7 +11,11 @@ import {
   FolderOpen,
   GripVertical,
   Image as ImageIcon,
+  Pause,
+  Play,
+  RotateCcw,
   Send,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
@@ -22,7 +27,26 @@ import {
   type DashboardSnapshot,
   type PublicMediaItem,
 } from '../../types';
-import { apiRequest, formatBytes, inspectAndThumbnailFile } from '../../lib/api';
+import {
+  ApiError,
+  apiRequest,
+  formatBytes,
+  inspectAndThumbnailFile,
+  type MediaInspectResult,
+} from '../../lib/api';
+import {
+  clearBatchDraft,
+  formatDurationPtBr,
+  formatEtaPtBr,
+  formatSpeedPtBr,
+  getEffectiveUploadLimits,
+  loadBatchDraft,
+  saveBatchDraft,
+  uploadFileChunkedResumable,
+  validateFileBeforeUpload,
+  type ResumableUploadRecord,
+  type UploadProgressSnapshot,
+} from '../../lib/chunkedUpload';
 import {
   addDaysToDateStr,
   formatSpDateTimeShort,
@@ -45,6 +69,26 @@ type ScheduleMode = 'daily' | 'same_day' | 'manual' | 'now';
 
 const SAME_DAY_TIMES = ['08:00', '11:00', '14:00', '17:00', '19:30', '21:00'];
 
+interface UploadQueueItem {
+  localId: string;
+  file?: File;
+  filename: string;
+  size: number;
+  lastModified: number;
+  mimeType: string;
+  meta: MediaInspectResult;
+  status: 'validating' | 'queued' | 'uploading' | 'paused' | 'error' | 'rejected' | 'done';
+  progress: UploadProgressSnapshot;
+  error?: string;
+  errorCode?: string;
+  uploadId?: string;
+  mediaId?: string;
+}
+
+function makeLocalUploadId(): string {
+  return `uq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
 export const UploadTab: React.FC<UploadTabProps> = ({
   dashboard,
   onUpdate,
@@ -52,27 +96,50 @@ export const UploadTab: React.FC<UploadTabProps> = ({
   onGoToQueue,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pauseFlagsRef = useRef<Record<string, boolean>>({});
+  const abortFnsRef = useRef<Record<string, (() => void) | null>>({});
+  const draftLoadedRef = useRef(false);
+
+  const userId = dashboard.user.id;
+  const uploadLimits = useMemo(() => getEffectiveUploadLimits(dashboard), [dashboard]);
+
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [draggingFiles, setDraggingFiles] = useState(false);
-  const [uploading, setUploading] = useState(false);
   const [scheduling, setScheduling] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [dragIndex, setDragIndex] = useState<number | null>(null);
 
-  // Batch items (auto-selected in upload order)
-  const pendingMedia = useMemo(
-    () => dashboard.media.filter((m) => m.hasOriginalFile),
-    [dashboard.media],
+  // Active upload queue (chunked resumable per file)
+  const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([]);
+  // Server-confirmed incomplete uploads recovered after page reload
+  const [recoveredResumables, setRecoveredResumables] = useState<ResumableUploadRecord[]>([]);
+
+  // STRICT ISOLATION: protect media already tied to any scheduled/active/partial/failed post
+  const scheduledMediaIds = useMemo(
+    () =>
+      new Set(
+        dashboard.posts
+          .filter((p) => p.status !== 'published')
+          .map((p) => p.mediaId),
+      ),
+    [dashboard.posts],
   );
-  const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>(() =>
-    pendingMedia.map((m) => m.id),
+  const protectedScheduledCount = useMemo(
+    () =>
+      dashboard.media.filter((m) => m.hasOriginalFile && scheduledMediaIds.has(m.id)).length,
+    [dashboard.media, scheduledMediaIds],
   );
+  const unscheduledMedia = useMemo(
+    () => dashboard.media.filter((m) => m.hasOriginalFile && !scheduledMediaIds.has(m.id)),
+    [dashboard.media, scheduledMediaIds],
+  );
+
+  // New batch state (restored from localStorage draft after reload; zero tokens saved!)
+  const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>([]);
   const [captions, setCaptions] = useState<Record<string, string>>({});
   const [sharedCaption, setSharedCaption] = useState('');
   const [aiGenerated, setAiGenerated] = useState(false);
-
-  // Schedule mode
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>('daily');
   const [startDate, setStartDate] = useState(() => getTomorrowDateStr());
   const [dailyTime, setDailyTime] = useState('08:00');
@@ -101,16 +168,85 @@ export const UploadTab: React.FC<UploadTabProps> = ({
     publishedNow: boolean;
   } | null>(null);
 
-  // Sync new pending uploads so all uploaded files are automatically selected in order
+  // Load persisted draft once per user (preserves caption, accounts, dates, AI flag, and incomplete uploads across reload)
   useEffect(() => {
-    const validSet = new Set(pendingMedia.map((m) => m.id));
+    if (draftLoadedRef.current || !userId) return;
+    draftLoadedRef.current = true;
+    const saved = loadBatchDraft(userId);
+    if (saved) {
+      if (typeof saved.sharedCaption === 'string') setSharedCaption(saved.sharedCaption);
+      if (saved.captions && typeof saved.captions === 'object') setCaptions(saved.captions);
+      if (typeof saved.aiGenerated === 'boolean') setAiGenerated(saved.aiGenerated);
+      if (saved.scheduleMode) setScheduleMode(saved.scheduleMode);
+      if (saved.startDate) setStartDate(saved.startDate);
+      if (saved.dailyTime) setDailyTime(saved.dailyTime);
+      if (saved.sameDayDate) setSameDayDate(saved.sameDayDate);
+      if (saved.sameDayInterval) setSameDayInterval(saved.sameDayInterval);
+      if (saved.manualDates && typeof saved.manualDates === 'object') setManualDates(saved.manualDates);
+      if (Array.isArray(saved.selectedAccountIds)) {
+        const validIds = new Set(socialAccounts.map((a) => a.id));
+        setSelectedAccountIds(saved.selectedAccountIds.filter((id) => validIds.has(id)));
+      }
+      if (Array.isArray(saved.batchMediaIds) && saved.batchMediaIds.length > 0) {
+        const validUnscheduled = new Set(unscheduledMedia.map((m) => m.id));
+        const restored = saved.batchMediaIds.filter((id) => validUnscheduled.has(id));
+        if (restored.length > 0) {
+          setSelectedOrderIds(restored);
+        }
+      }
+      if (Array.isArray(saved.pendingResumables) && saved.pendingResumables.length > 0) {
+        void (async () => {
+          const verified: ResumableUploadRecord[] = [];
+          for (const rec of saved.pendingResumables) {
+            try {
+              const st = await apiRequest<{
+                uploadId: string;
+                status: 'uploading' | 'completing' | 'completed';
+                uploadedChunks: number[];
+                receivedBytes: number;
+                totalBytes: number;
+                totalChunks: number;
+                media?: PublicMediaItem;
+              }>(`/api/media/upload/${encodeURIComponent(rec.uploadId)}/status`);
+              if (st.status === 'completed' && st.media) {
+                setSelectedOrderIds((prev) =>
+                  prev.includes(st.media!.id) ? prev : [...prev, st.media!.id],
+                );
+              } else if (st.status === 'uploading') {
+                verified.push({
+                  ...rec,
+                  uploadedChunks: st.uploadedChunks,
+                  receivedBytes: st.receivedBytes,
+                  totalChunks: st.totalChunks,
+                });
+              }
+            } catch {
+              // Session expired or removed on server — skip silently
+            }
+          }
+          if (verified.length > 0) {
+            setRecoveredResumables(verified);
+            setMessage(
+              `${verified.length} envio(s) interrompido(s) encontrado(s) no servidor. Selecione o mesmo arquivo para retomar sem duplicar — legenda, contas e datas já foram restauradas.`,
+            );
+          }
+        })();
+      }
+    } else if (unscheduledMedia.length > 0) {
+      setSelectedOrderIds(unscheduledMedia.map((m) => m.id));
+    }
+  }, [userId, socialAccounts, unscheduledMedia]);
+
+  // Keep selectedOrderIds strictly isolated to valid unscheduled media (never pull in already-scheduled posts!)
+  useEffect(() => {
+    const validSet = new Set(unscheduledMedia.map((m) => m.id));
     setSelectedOrderIds((prev) => {
       const kept = prev.filter((id) => validSet.has(id));
-      const added = pendingMedia.map((m) => m.id).filter((id) => !kept.includes(id));
+      const added = unscheduledMedia.map((m) => m.id).filter((id) => !kept.includes(id));
       if (kept.length === prev.length && added.length === 0) return prev;
       return [...kept, ...added];
     });
-  }, [pendingMedia]);
+  }, [unscheduledMedia]);
 
   // Keep selectedAccountIds valid
   useEffect(() => {
@@ -118,12 +254,71 @@ export const UploadTab: React.FC<UploadTabProps> = ({
     setSelectedAccountIds((prev) => prev.filter((id) => validIds.has(id)));
   }, [socialAccounts]);
 
+  // Persist draft automatically whenever form fields or resumables change
+  useEffect(() => {
+    if (!draftLoadedRef.current || !userId || successInfo) return;
+    const activeResumables: ResumableUploadRecord[] = [
+      ...recoveredResumables,
+      ...uploadQueue
+        .filter((q) => q.uploadId && q.status !== 'done' && q.status !== 'rejected')
+        .map((q) => ({
+          uploadId: q.uploadId!,
+          filename: q.filename,
+          size: q.size,
+          lastModified: q.lastModified,
+          mimeType: q.mimeType,
+          totalChunks: q.progress.totalChunks || 1,
+          uploadedChunks: [],
+          receivedBytes: q.progress.uploadedBytes || 0,
+          meta: { ...q.meta, thumb: '' },
+          updatedAt: new Date().toISOString(),
+        })),
+    ];
+    const dedupResumables = Array.from(
+      new Map(activeResumables.map((r) => [r.uploadId, r])).values(),
+    );
+    saveBatchDraft(userId, {
+      sharedCaption,
+      captions,
+      aiGenerated,
+      scheduleMode,
+      startDate,
+      dailyTime,
+      sameDayDate,
+      sameDayInterval,
+      manualDates,
+      selectedAccountIds,
+      batchMediaIds: selectedOrderIds,
+      pendingResumables: dedupResumables,
+      updatedAt: new Date().toISOString(),
+    });
+  }, [
+    userId,
+    sharedCaption,
+    captions,
+    aiGenerated,
+    scheduleMode,
+    startDate,
+    dailyTime,
+    sameDayDate,
+    sameDayInterval,
+    manualDates,
+    selectedAccountIds,
+    selectedOrderIds,
+    recoveredResumables,
+    uploadQueue,
+    successInfo,
+  ]);
+
   const mediaMap = useMemo(
-    () => new Map(pendingMedia.map((m) => [m.id, m])),
-    [pendingMedia],
+    () => new Map(unscheduledMedia.map((m) => [m.id, m])),
+    [unscheduledMedia],
   );
   const batchItems = useMemo(
-    () => selectedOrderIds.map((id) => mediaMap.get(id)).filter((m): m is PublicMediaItem => Boolean(m)),
+    () =>
+      selectedOrderIds
+        .map((id) => mediaMap.get(id))
+        .filter((m): m is PublicMediaItem => Boolean(m)),
     [selectedOrderIds, mediaMap],
   );
 
@@ -132,6 +327,10 @@ export const UploadTab: React.FC<UploadTabProps> = ({
     dashboard.storage.limitBytes > 0
       ? Math.round((dashboard.storage.usedBytes / dashboard.storage.limitBytes) * 100)
       : 0,
+  );
+
+  const hasActiveUpload = uploadQueue.some(
+    (q) => q.status === 'validating' || q.status === 'uploading',
   );
 
   const computeScheduledIsoForIndex = (mediaId: string, idx: number): string => {
@@ -157,68 +356,254 @@ export const UploadTab: React.FC<UploadTabProps> = ({
     return toIsoFromSaoPaulo(manual?.date || fallbackDate, manual?.time || dailyTime);
   };
 
-  const handleUploadFiles = async (fileList: FileList | File[]) => {
-    const files = Array.from(fileList).slice(0, 100);
+  const runUploadForQueueItem = async (item: UploadQueueItem) => {
+    if (!item.file) return;
+    pauseFlagsRef.current[item.localId] = false;
+
+    setUploadQueue((prev) =>
+      prev.map((q) =>
+        q.localId === item.localId
+          ? {
+              ...q,
+              status: 'uploading',
+              error: undefined,
+              errorCode: undefined,
+              progress: { ...q.progress, phase: 'uploading' },
+            }
+          : q,
+      ),
+    );
+
+    try {
+      const res = await uploadFileChunkedResumable({
+        file: item.file,
+        meta: item.meta,
+        shouldPause: () => Boolean(pauseFlagsRef.current[item.localId]),
+        setAbortFn: (fn) => {
+          abortFnsRef.current[item.localId] = fn;
+        },
+        onSessionUpdate: (rec) => {
+          setUploadQueue((prev) =>
+            prev.map((q) =>
+              q.localId === item.localId ? { ...q, uploadId: rec.uploadId } : q,
+            ),
+          );
+          setRecoveredResumables((prev) =>
+            prev.filter(
+              (r) =>
+                !(
+                  r.uploadId === rec.uploadId ||
+                  (r.filename === rec.filename && r.size === rec.size && r.lastModified === rec.lastModified)
+                ),
+            ),
+          );
+        },
+        onProgress: (snap) => {
+          setUploadQueue((prev) =>
+            prev.map((q) =>
+              q.localId === item.localId
+                ? {
+                    ...q,
+                    uploadId: snap.uploadId || q.uploadId,
+                    progress: snap,
+                  }
+                : q,
+            ),
+          );
+        },
+      });
+
+      onUpdate(res.dashboard);
+      setSelectedOrderIds((prev) =>
+        prev.includes(res.uploaded.id) ? prev : [...prev, res.uploaded.id],
+      );
+      setUploadQueue((prev) =>
+        prev.map((q) =>
+          q.localId === item.localId
+            ? {
+                ...q,
+                status: 'done',
+                mediaId: res.uploaded.id,
+                error: undefined,
+                progress: {
+                  ...q.progress,
+                  percent: 100,
+                  uploadedBytes: q.size,
+                  etaSec: 0,
+                  phase: 'done',
+                },
+              }
+            : q,
+        ),
+      );
+      setRecoveredResumables((prev) =>
+        prev.filter((r) => r.uploadId !== item.uploadId && r.filename !== item.filename),
+      );
+      setMessage(
+        `${item.filename} (${formatBytes(item.size)}) enviado e criptografado com segurança.`,
+      );
+    } catch (err) {
+      const apiErr = err instanceof ApiError ? err : null;
+      const isPaused = apiErr?.code === 'PAUSED' || Boolean(pauseFlagsRef.current[item.localId]);
+      setUploadQueue((prev) =>
+        prev.map((q) =>
+          q.localId === item.localId
+            ? {
+                ...q,
+                status: isPaused ? 'paused' : 'error',
+                error: isPaused
+                  ? 'Envio pausado. Clique em Retomar para continuar de onde parou.'
+                  : err instanceof Error
+                    ? err.message
+                    : 'Falha ao enviar parte do arquivo.',
+                errorCode: apiErr?.code || (isPaused ? 'PAUSED' : 'UPLOAD_ERROR'),
+                progress: {
+                  ...q.progress,
+                  phase: isPaused ? 'paused' : 'error',
+                  speedBytesPerSec: 0,
+                  etaSec: null,
+                },
+              }
+            : q,
+        ),
+      );
+      if (!isPaused) {
+        setError(
+          `Falha em "${item.filename}": ${
+            err instanceof Error ? err.message : 'verifique sua conexão.'
+          } Sua legenda, contas e datas continuam salvas.`,
+        );
+      }
+    } finally {
+      abortFnsRef.current[item.localId] = null;
+    }
+  };
+
+  const handleSelectFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList).slice(0, uploadLimits.maxFilesPerBatch);
     if (files.length === 0) return;
     setError('');
     setMessage('');
     setSuccessInfo(null);
-    setUploading(true);
+
+    const placeholders: UploadQueueItem[] = files.map((file) => ({
+      localId: makeLocalUploadId(),
+      file,
+      filename: file.name,
+      size: file.size,
+      lastModified: file.lastModified || 0,
+      mimeType: file.type || '',
+      meta: { thumb: '' },
+      status: 'validating',
+      progress: {
+        percent: 0,
+        uploadedBytes: 0,
+        totalBytes: file.size,
+        speedBytesPerSec: 0,
+        etaSec: null,
+        currentChunk: 0,
+        totalChunks: Math.max(1, Math.ceil(file.size / uploadLimits.chunkSizeBytes)),
+        phase: 'init',
+      },
+    }));
+
+    setUploadQueue((prev) => [...placeholders, ...prev]);
+
+    let queuedExtraBytes = uploadQueue
+      .filter((q) => q.status === 'uploading' || q.status === 'queued')
+      .reduce((acc, q) => acc + Math.max(0, q.size - q.progress.uploadedBytes), 0);
+
+    const readyToUpload: UploadQueueItem[] = [];
+
+    for (let i = 0; i < files.length; i += 1) {
+      const file = files[i];
+      const placeholder = placeholders[i];
+      const inspected = await inspectAndThumbnailFile(file);
+      const validation = validateFileBeforeUpload(
+        file,
+        inspected,
+        uploadLimits,
+        dashboard.plan.name,
+        queuedExtraBytes,
+      );
+
+      if (!validation.ok) {
+        setUploadQueue((prev) =>
+          prev.map((q) =>
+            q.localId === placeholder.localId
+              ? {
+                  ...q,
+                  mimeType: validation.resolvedMime,
+                  meta: inspected,
+                  status: 'rejected',
+                  error: validation.reason,
+                  errorCode: validation.code,
+                  progress: { ...q.progress, phase: 'error' },
+                }
+              : q,
+          ),
+        );
+        continue;
+      }
+
+      queuedExtraBytes += file.size;
+      const updatedItem: UploadQueueItem = {
+        ...placeholder,
+        mimeType: validation.resolvedMime,
+        meta: inspected,
+        status: 'queued',
+      };
+      readyToUpload.push(updatedItem);
+      setUploadQueue((prev) =>
+        prev.map((q) => (q.localId === placeholder.localId ? updatedItem : q)),
+      );
+    }
+
+    if (fileInputRef.current) fileInputRef.current.value = '';
+
+    // Upload sequentially so RAM and mobile bandwidth stay smooth and predictable
+    for (const item of readyToUpload) {
+      await runUploadForQueueItem(item);
+    }
+  };
+
+  const handlePauseUpload = (localId: string) => {
+    pauseFlagsRef.current[localId] = true;
+    abortFnsRef.current[localId]?.();
+  };
+
+  const handleResumeUpload = (item: UploadQueueItem) => {
+    setError('');
+    if (!item.file) {
+      fileInputRef.current?.click();
+      return;
+    }
+    void runUploadForQueueItem(item);
+  };
+
+  const handleCancelUpload = async (item: UploadQueueItem) => {
+    pauseFlagsRef.current[item.localId] = true;
+    abortFnsRef.current[item.localId]?.();
+    if (item.uploadId && item.status !== 'done') {
+      try {
+        await apiRequest(`/api/media/upload/${encodeURIComponent(item.uploadId)}`, {
+          method: 'DELETE',
+        });
+      } catch {
+        // ignore cancel error
+      }
+    }
+    setUploadQueue((prev) => prev.filter((q) => q.localId !== item.localId));
+  };
+
+  const handleDismissRecovered = async (rec: ResumableUploadRecord) => {
+    setRecoveredResumables((prev) => prev.filter((r) => r.uploadId !== rec.uploadId));
     try {
-      const inspected = await Promise.all(files.map((f) => inspectAndThumbnailFile(f)));
-      const warnings = inspected
-        .map((r, i) => (r.error ? `${files[i].name}: ${r.error}` : null))
-        .filter((x): x is string => Boolean(x));
-
-      const validIndices = inspected
-        .map((r, i) => (!r.error ? i : -1))
-        .filter((i) => i >= 0);
-
-      if (validIndices.length === 0) {
-        setError(`Nenhum arquivo pôde ser enviado. ${warnings.join(' · ')}`);
-        return;
-      }
-
-      const validFiles = validIndices.map((i) => files[i]);
-      const thumbs = validIndices.map((i) => inspected[i].thumb);
-      const metas = validIndices.map((i) => ({
-        width: inspected[i].width,
-        height: inspected[i].height,
-        durationSec: inspected[i].durationSec,
-        aspectRatioLabel: inspected[i].aspectRatioLabel,
-        isVertical916: inspected[i].isVertical916,
-      }));
-
-      const formData = new FormData();
-      validFiles.forEach((f) => formData.append('files', f));
-      formData.append('thumbnails', JSON.stringify(thumbs));
-      formData.append('metas', JSON.stringify(metas));
-
-      const res = await apiRequest<{ uploaded: PublicMediaItem[]; dashboard: DashboardSnapshot }>(
-        '/api/media/upload',
-        { method: 'POST', body: formData },
-      );
-      onUpdate(res.dashboard);
-      // Automatically select newly uploaded items in upload order
-      const uploadedIds = res.uploaded.map((u) => u.id);
-      setSelectedOrderIds((prev) => {
-        const merged = [...prev];
-        for (const id of uploadedIds) {
-          if (!merged.includes(id)) merged.push(id);
-        }
-        return merged;
+      await apiRequest(`/api/media/upload/${encodeURIComponent(rec.uploadId)}`, {
+        method: 'DELETE',
       });
-      setMessage(
-        `${res.uploaded.length} arquivo(s) enviado(s) e já selecionado(s) na ordem abaixo.`,
-      );
-      if (warnings.length > 0) {
-        setError(`Alguns arquivos foram ignorados: ${warnings.join(' · ')}`);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erro ao enviar arquivos.');
-    } finally {
-      setUploading(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
+    } catch {
+      // ignore
     }
   };
 
@@ -242,35 +627,27 @@ export const UploadTab: React.FC<UploadTabProps> = ({
       setMessage(`${res.imported.length} mídia(s) importada(s) do Google Drive.`);
       setShowDriveImport(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erro ao importar do Google Drive.');
+      setError(err instanceof Error ? err.message : 'Falha ao importar do Google Drive.');
     } finally {
       setImportingDrive(false);
     }
   };
 
-  const persistOrder = async (nextIds: string[]) => {
-    setSelectedOrderIds(nextIds);
-    const otherIds = dashboard.media.map((m) => m.id).filter((id) => !nextIds.includes(id));
-    try {
-      const res = await apiRequest<{ dashboard: DashboardSnapshot }>('/api/media/reorder', {
-        method: 'POST',
-        body: JSON.stringify({ orderedIds: [...nextIds, ...otherIds] }),
-      });
-      onUpdate(res.dashboard);
-    } catch {
-      // Keep local batch order even if reorder persistence fails transiently
-    }
-  };
-
+  // Reorder ONLY inside this new batch — NEVER modify/reorder already-scheduled media!
   const moveBatchItem = (from: number, to: number) => {
     if (to < 0 || to >= selectedOrderIds.length || from === to) return;
     const list = [...selectedOrderIds];
     const [moved] = list.splice(from, 1);
     list.splice(to, 0, moved);
-    void persistOrder(list);
+    setSelectedOrderIds(list);
   };
 
   const handleRemoveFromBatch = async (id: string, deleteFromServer = false) => {
+    // Safety guard: never allow deleting a media item tied to an active scheduled post
+    if (scheduledMediaIds.has(id)) {
+      setError('Esta mídia pertence a um agendamento salvo e está protegida.');
+      return;
+    }
     setSelectedOrderIds((prev) => prev.filter((item) => item !== id));
     if (deleteFromServer) {
       setError('');
@@ -332,7 +709,6 @@ export const UploadTab: React.FC<UploadTabProps> = ({
       );
       let latestDashboard = res.dashboard;
       if (scheduleMode === 'now' && res.count > 0) {
-        // Immediately trigger publishing for the just-created posts
         const newPosts = latestDashboard.posts
           .filter((p) => items.some((it) => it.mediaId === p.mediaId && p.status === 'scheduled'))
           .slice(-res.count);
@@ -349,6 +725,9 @@ export const UploadTab: React.FC<UploadTabProps> = ({
         }
       }
       onUpdate(latestDashboard);
+      clearBatchDraft(userId);
+      setUploadQueue([]);
+      setRecoveredResumables([]);
       setSuccessInfo({
         count: res.count,
         nextDateLabel: items[0] ? formatSpDateTimeShort(items[0].scheduledAt) : '—',
@@ -396,6 +775,7 @@ export const UploadTab: React.FC<UploadTabProps> = ({
               setStep(1);
               setSharedCaption('');
               setCaptions({});
+              setSelectedOrderIds([]);
               setMessage('');
             }}
             className="min-h-[48px] rounded-xl border border-[#C9BEE0] bg-white px-6 text-sm font-semibold text-[#5B21B6] hover:bg-[#F4F2F8]"
@@ -415,7 +795,8 @@ export const UploadTab: React.FC<UploadTabProps> = ({
           <div>
             <h2 className="text-xl font-bold text-[#140B24]">Novo lote</h2>
             <p className="mt-0.5 text-sm text-[#584E6E]">
-              Envie suas fotos ou vídeos, escolha as contas e confirme em 3 passos simples.
+              Envie fotos ou vídeos em partes seguras (até{' '}
+              <strong className="text-[#140B24]">{uploadLimits.maxFileSizeMb} MB por arquivo</strong>), escolha as contas e confirme em 3 passos.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
@@ -439,6 +820,15 @@ export const UploadTab: React.FC<UploadTabProps> = ({
             style={{ width: `${Math.max(storagePct, dashboard.storage.usedBytes > 0 ? 3 : 0)}%` }}
           />
         </div>
+
+        {protectedScheduledCount > 0 && (
+          <p className="mt-2.5 flex items-center gap-1.5 text-xs text-[#584E6E]">
+            <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#15803D]" />
+            <span>
+              <strong>{protectedScheduledCount} mídia(s) já agendada(s)</strong> estão isoladas e protegidas na Fila e no Calendário — este novo lote não altera nenhum agendamento salvo.
+            </span>
+          </p>
+        )}
 
         <div className="mt-4 grid grid-cols-3 gap-2">
           {[
@@ -480,7 +870,59 @@ export const UploadTab: React.FC<UploadTabProps> = ({
         </p>
       )}
 
-      {/* STEP 1: Upload + Auto-Selected Numbered Grid + Schedule Mode */}
+      {/* Recovered incomplete uploads after page reload */}
+      {recoveredResumables.length > 0 && (
+        <section className="space-y-2 rounded-2xl border border-amber-300 bg-amber-50 p-4">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+            <div className="flex-1">
+              <p className="text-sm font-bold text-amber-950">
+                Envio interrompido recuperado após recarregar a página
+              </p>
+              <p className="mt-0.5 text-xs text-amber-900">
+                Sua legenda, contas e datas continuam salvas. Escolha o mesmo arquivo abaixo para retomar exatamente de onde parou, sem duplicar mídia.
+              </p>
+            </div>
+          </div>
+          <div className="space-y-2 pt-1">
+            {recoveredResumables.map((rec) => {
+              const pct = rec.size > 0 ? Math.min(99, Math.round((rec.receivedBytes / rec.size) * 100)) : 0;
+              return (
+                <div
+                  key={rec.uploadId}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-white px-3 py-2.5"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate text-xs font-bold text-[#140B24]">{rec.filename}</p>
+                    <p className="font-mono text-[11px] text-[#584E6E] tabular-nums">
+                      {formatBytes(rec.receivedBytes)} / {formatBytes(rec.size)} ({pct}% salvo no servidor · {rec.uploadedChunks.length}/{rec.totalChunks} partes)
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="inline-flex min-h-[36px] items-center gap-1 rounded-lg bg-[#5B21B6] px-3 text-xs font-bold text-white hover:bg-[#4C1D95]"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      Selecionar para retomar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDismissRecovered(rec)}
+                      className="min-h-[36px] rounded-lg px-2 text-xs font-semibold text-[#584E6E] hover:bg-[#F4F2F8]"
+                    >
+                      Descartar
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* STEP 1: Upload + Chunked Queue + Auto-Selected Numbered Grid + Schedule Mode */}
       {step === 1 && (
         <div className="space-y-5">
           <div
@@ -493,7 +935,7 @@ export const UploadTab: React.FC<UploadTabProps> = ({
               e.preventDefault();
               setDraggingFiles(false);
               if (e.dataTransfer.files?.length) {
-                void handleUploadFiles(e.dataTransfer.files);
+                void handleSelectFiles(e.dataTransfer.files);
               }
             }}
             className={`flex flex-col items-center justify-center rounded-2xl border-2 border-dashed p-6 text-center transition-colors sm:p-8 ${
@@ -508,28 +950,34 @@ export const UploadTab: React.FC<UploadTabProps> = ({
             <h3 className="mt-3 text-lg font-bold text-[#140B24]">
               Envie suas fotos ou vídeos
             </h3>
-            <p className="mt-1 max-w-lg text-sm text-[#584E6E]">
-              Tudo que você enviar já entra selecionado automaticamente na ordem 1, 2, 3...
-              Aceita JPG, PNG, WEBP, GIF, MP4, MOV e WEBM (até 100 arquivos).
+            <p className="mt-1 max-w-xl text-sm text-[#584E6E]">
+              Envio retomável em partes de{' '}
+              <strong>{(uploadLimits.chunkSizeBytes / (1024 * 1024)).toFixed(0)} MB</strong>{' '}
+              (sem travar em vídeos grandes). Se a internet cair, você retoma do ponto onde parou.
             </p>
+            <div className="mt-2.5 flex flex-wrap justify-center gap-x-4 gap-y-1 font-mono text-[11px] text-[#584E6E] tabular-nums">
+              <span>Limite por arquivo ({dashboard.plan.name}): <strong>{uploadLimits.maxFileSizeMb} MB</strong></span>
+              <span>Espaço livre: <strong>{formatBytes(uploadLimits.storageRemainingBytes)}</strong></span>
+              <span>Duração máx.: <strong>{Math.round(uploadLimits.maxVideoDurationSec / 60)} min</strong></span>
+              <span>Formatos: <strong>JPG, PNG, WEBP, GIF, MP4, MOV, WEBM</strong></span>
+            </div>
             <input
               ref={fileInputRef}
               type="file"
               multiple
-              accept="image/*,video/*"
+              accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm,.jpg,.jpeg,.png,.webp,.gif"
               className="hidden"
               onChange={(e) => {
-                if (e.target.files) void handleUploadFiles(e.target.files);
+                if (e.target.files) void handleSelectFiles(e.target.files);
               }}
             />
             <div className="mt-4 flex flex-wrap justify-center gap-2">
               <button
                 type="button"
-                disabled={uploading}
                 onClick={() => fileInputRef.current?.click()}
-                className="min-h-[48px] rounded-xl bg-[#A3E635] px-6 text-sm font-bold text-[#140B24] hover:bg-[#84CC16] disabled:opacity-60"
+                className="min-h-[48px] rounded-xl bg-[#A3E635] px-6 text-sm font-bold text-[#140B24] hover:bg-[#84CC16]"
               >
-                {uploading ? 'Enviando arquivos...' : 'Escolher fotos e vídeos'}
+                {hasActiveUpload ? 'Adicionar mais arquivos' : 'Escolher fotos e vídeos'}
               </button>
               <button
                 type="button"
@@ -540,7 +988,165 @@ export const UploadTab: React.FC<UploadTabProps> = ({
                 Google Drive
               </button>
             </div>
+            <p className="mt-3 max-w-xl text-[11px] text-[#584E6E]">
+              {uploadLimits.storageLocationLabel}
+            </p>
           </div>
+
+          {/* Active & Failed Resumable Upload Queue */}
+          {uploadQueue.length > 0 && (
+            <section className="space-y-2.5 rounded-2xl border border-[#E4DFEE] bg-white p-4">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-sm font-bold text-[#140B24]">
+                  Progresso dos envios ({uploadQueue.length})
+                </h4>
+                {uploadQueue.every((q) => q.status === 'done' || q.status === 'rejected') && (
+                  <button
+                    type="button"
+                    onClick={() => setUploadQueue([])}
+                    className="text-xs font-semibold text-[#5B21B6] hover:underline"
+                  >
+                    Limpar concluídos
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-2.5">
+                {uploadQueue.map((item) => {
+                  const resLabel =
+                    item.meta.width && item.meta.height
+                      ? `${item.meta.width}×${item.meta.height}`
+                      : undefined;
+                  const isDone = item.status === 'done';
+                  const isErr = item.status === 'error' || item.status === 'rejected';
+                  const isPaused = item.status === 'paused';
+                  const isUploading = item.status === 'uploading';
+                  return (
+                    <div
+                      key={item.localId}
+                      className={`rounded-xl border p-3 ${
+                        isErr
+                          ? 'border-red-200 bg-red-50/70'
+                          : isDone
+                            ? 'border-emerald-200 bg-[#F0FDF4]'
+                            : isPaused
+                              ? 'border-amber-200 bg-amber-50/60'
+                              : 'border-[#E4DFEE] bg-[#FAFAFA]'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            {item.mimeType.startsWith('video/') ? (
+                              <Video className="h-4 w-4 shrink-0 text-[#5B21B6]" />
+                            ) : (
+                              <ImageIcon className="h-4 w-4 shrink-0 text-[#5B21B6]" />
+                            )}
+                            <p className="truncate text-xs font-bold text-[#140B24]" title={item.filename}>
+                              {item.filename}
+                            </p>
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-[#584E6E] tabular-nums">
+                            <span>{formatBytes(item.size)}</span>
+                            {item.meta.durationSec ? (
+                              <span>Duração: {formatDurationPtBr(item.meta.durationSec)}</span>
+                            ) : null}
+                            {resLabel ? <span>{resLabel}</span> : null}
+                            {item.meta.aspectRatioLabel ? <span>{item.meta.aspectRatioLabel}</span> : null}
+                            {item.progress.totalChunks > 1 && !isDone && item.status !== 'rejected' && (
+                              <span>
+                                Parte {Math.min(item.progress.currentChunk || 1, item.progress.totalChunks)}/
+                                {item.progress.totalChunks}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {isUploading && (
+                            <button
+                              type="button"
+                              onClick={() => handlePauseUpload(item.localId)}
+                              className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-[#C9BEE0] bg-white px-2.5 text-xs font-semibold text-[#140B24] hover:bg-[#F4F2F8]"
+                            >
+                              <Pause className="h-3.5 w-3.5" />
+                              Pausar
+                            </button>
+                          )}
+                          {(isPaused || (item.status === 'error' && item.file)) && (
+                            <button
+                              type="button"
+                              onClick={() => handleResumeUpload(item)}
+                              className="inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-[#5B21B6] px-2.5 text-xs font-bold text-white hover:bg-[#4C1D95]"
+                            >
+                              {isPaused ? <Play className="h-3.5 w-3.5" /> : <RotateCcw className="h-3.5 w-3.5" />}
+                              {isPaused ? 'Retomar' : 'Tentar de novo'}
+                            </button>
+                          )}
+                          {!isDone && (
+                            <button
+                              type="button"
+                              onClick={() => void handleCancelUpload(item)}
+                              aria-label={`Remover ${item.filename}`}
+                              className="flex min-h-[34px] min-w-[34px] items-center justify-center rounded-lg text-[#584E6E] hover:bg-white hover:text-red-700"
+                            >
+                              <X className="h-4 w-4" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {item.status !== 'rejected' && (
+                        <div className="mt-2.5">
+                          <div className="h-2 w-full overflow-hidden rounded-full bg-[#E4DFEE]">
+                            <div
+                              className={`h-full rounded-full transition-all ${
+                                isDone
+                                  ? 'bg-[#15803D]'
+                                  : isErr
+                                    ? 'bg-red-600'
+                                    : isPaused
+                                      ? 'bg-amber-500'
+                                      : 'bg-[#5B21B6]'
+                              }`}
+                              style={{ width: `${Math.max(item.progress.percent, isUploading ? 2 : 0)}%` }}
+                            />
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums">
+                            <span className="font-semibold text-[#140B24]">
+                              {item.status === 'validating'
+                                ? 'Validando arquivo...'
+                                : item.status === 'queued'
+                                  ? 'Na fila para envio'
+                                  : item.progress.phase === 'completing'
+                                    ? '99% · Finalizando e criptografando...'
+                                    : isDone
+                                      ? '100% · Enviado e criptografado'
+                                      : isPaused
+                                        ? `${item.progress.percent}% · Pausado (${formatBytes(item.progress.uploadedBytes)} salvos)`
+                                        : isErr
+                                          ? `${item.progress.percent}% · Interrompido`
+                                          : `${item.progress.percent}% · ${formatBytes(item.progress.uploadedBytes)} / ${formatBytes(item.size)}`}
+                            </span>
+                            {isUploading && item.progress.phase === 'uploading' && (
+                              <span className="text-[#584E6E]">
+                                {formatSpeedPtBr(item.progress.speedBytesPerSec)} · Resta{' '}
+                                {formatEtaPtBr(item.progress.etaSec)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {item.error && (
+                        <p className="mt-2 text-xs font-medium text-red-700">{item.error}</p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
 
           {showDriveImport && (
             <div className="rounded-2xl border border-[#E4DFEE] bg-white p-4">
@@ -586,7 +1192,7 @@ export const UploadTab: React.FC<UploadTabProps> = ({
                   Como você quer agendar este lote?
                 </h3>
                 <span className="font-mono text-xs font-semibold text-[#5B21B6] tabular-nums">
-                  {batchItems.length} mídia(s) selecionada(s)
+                  {batchItems.length} mídia(s) nova(s) selecionada(s)
                 </span>
               </div>
 
@@ -729,24 +1335,24 @@ export const UploadTab: React.FC<UploadTabProps> = ({
             </section>
           )}
 
-          {/* Numbered Batch Grid */}
+          {/* Numbered Batch Grid (Strictly New / Unscheduled Media Only) */}
           {batchItems.length === 0 ? (
             <div className="rounded-2xl border border-[#E4DFEE] bg-white p-8 text-center">
               <p className="text-sm font-semibold text-[#140B24]">
-                Nenhuma mídia no lote ainda.
+                Nenhuma mídia nova neste lote ainda.
               </p>
               <p className="mt-1 text-xs text-[#584E6E]">
-                Envie fotos ou vídeos acima para começar. Elas já aparecem numeradas e prontas para agendar.
+                Envie fotos ou vídeos acima — eles serão validados, enviados em partes de 4 MB e adicionados aqui sem mexer em agendamentos existentes.
               </p>
             </div>
           ) : (
             <section className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-base font-bold text-[#140B24]">
-                  Ordem de publicação ({batchItems.length})
+                  Ordem de publicação do novo lote ({batchItems.length})
                 </h3>
                 <p className="text-xs text-[#584E6E]">
-                  Arraste os cards ou use as setas para mudar a ordem.
+                  Arraste os cards ou use as setas para mudar a ordem (isolado dos agendamentos salvos).
                 </p>
               </div>
 
@@ -808,6 +1414,17 @@ export const UploadTab: React.FC<UploadTabProps> = ({
                             {formatBytes(item.originalSizeBytes)}
                           </span>
                         </div>
+                        {(item.durationSec || (item.width && item.height)) && (
+                          <p className="font-mono text-[10px] text-[#584E6E] tabular-nums">
+                            {[
+                              item.durationSec ? `Duração ${formatDurationPtBr(item.durationSec)}` : null,
+                              item.width && item.height ? `${item.width}×${item.height}` : null,
+                              item.aspectRatioLabel || null,
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </p>
+                        )}
 
                         {scheduleMode === 'manual' && (
                           <div className="grid grid-cols-2 gap-1.5">
@@ -1022,7 +1639,12 @@ export const UploadTab: React.FC<UploadTabProps> = ({
           {selectedAccounts.length > 0 && (
             <div className="rounded-xl bg-[#F4F2F8] p-3.5 text-xs text-[#140B24]">
               <strong>Resumo do destino:</strong> {batchItems.length} post(s) serão publicados em{' '}
-              <strong>{selectedAccounts.map((a) => `${PROVIDER_META[a.provider].shortName} (${a.handle})`).join(', ')}</strong>.
+              <strong>
+                {selectedAccounts
+                  .map((a) => `${PROVIDER_META[a.provider].shortName} (${a.handle})`)
+                  .join(', ')}
+              </strong>
+              .
             </div>
           )}
 
@@ -1077,7 +1699,13 @@ export const UploadTab: React.FC<UploadTabProps> = ({
                   </div>
                   <div className="min-w-0 flex-1">
                     <p className="font-mono text-xs font-bold text-[#140B24] tabular-nums">
-                      {scheduleMode === 'now' ? 'Publicar agora' : `${formatSpDateTimeShort(iso)} (Brasília)`}
+                      {scheduleMode === 'now'
+                        ? 'Publicar agora'
+                        : `${formatSpDateTimeShort(iso)} (Brasília)`}
+                      <span className="ml-2 font-normal text-[#584E6E]">
+                        {formatBytes(item.originalSizeBytes)}
+                        {item.durationSec ? ` · ${formatDurationPtBr(item.durationSec)}` : ''}
+                      </span>
                     </p>
                     <p className="mt-0.5 truncate text-xs text-[#584E6E]">
                       {selectedAccounts

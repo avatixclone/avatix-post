@@ -173,10 +173,123 @@
       "userId": "usr_7f4785decfafc527",
       "name": "Pequeno negócio BR",
       "tags": "#pequenonegocio #empreendedorismo #novidades #dicas #brasil"
+    },
+    {
+      "id": "ht_dae61af2d59f2139",
+      "userId": "usr_bfafb945f86954ae",
+      "name": "Pequeno negócio BR",
+      "tags": "#pequenonegocio #empreendedorismo #novidades #dicas #brasil"
+    },
+    {
+      "id": "ht_d7e97c1a761ccfa4",
+      "userId": "usr_9d194beb69a1abcc",
+      "name": "Pequeno negócio BR",
+      "tags": "#pequenonegocio #empreendedorismo #novidades #dicas #brasil"
+    },
+    {
+      "id": "ht_ae8621ca98592c27",
+      "userId": "usr_11b2df3585241a33",
+      "name": "Pequeno negócio BR",
+      "tags": "#pequenonegocio #empreendedorismo #novidades #dicas #brasil"
     }
   ],
   "payments": [],
   "auditLogs": [
+    {
+      "id": "log_b5659dae920d8ba0",
+      "action": "lgpd_delete",
+      "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
+      "createdAt": "2026-12-30T20:20:09.880Z"
+    },
+    {
+      "id": "log_778c310a1793e7d1",
+      "action": "lgpd_delete",
+      "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
+      "createdAt": "2026-12-30T20:20:09.803Z"
+    },
+    {
+      "id": "log_c7779e25ae94bc9d",
+      "action": "lgpd_delete",
+      "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
+      "createdAt": "2026-12-30T20:20:09.721Z"
+    },
+    {
+      "id": "log_82dbdae5cdcfb604",
+      "userId": "usr_8937615e52f80cd0",
+      "action": "post_published",
+      "detail": "Post post_fb036cd148f09633 publicado em todas as 1 conta(s) (modo demonstração). Mídia original removida.",
+      "createdAt": "2026-12-30T20:19:12.164Z"
+    },
+    {
+      "id": "log_1addeadfa2df62f3",
+      "userId": "usr_8937615e52f80cd0",
+      "action": "post_error",
+      "detail": "Post post_fb036cd148f09633 manteve arquivo original após erro (tentativa 1, America/Sao_Paulo).",
+      "createdAt": "2026-12-30T20:19:12.138Z"
+    },
+    {
+      "id": "log_989b30b7debd8bda",
+      "userId": "usr_8937615e52f80cd0",
+      "action": "batch_schedule",
+      "detail": "1 post(s) agendado(s) em lote.",
+      "createdAt": "2026-12-30T20:19:12.120Z"
+    },
+    {
+      "id": "log_232a67e3f6d1a2b3",
+      "userId": "usr_8937615e52f80cd0",
+      "action": "media_upload",
+      "detail": "Arquivo pub5_test_5mb.mp4 (5.0 MB) salvo em partes com criptografia AES-256-GCM.",
+      "createdAt": "2026-12-30T20:19:12.094Z"
+    },
+    {
+      "id": "log_89896eea727fe4e6",
+      "userId": "usr_8937615e52f80cd0",
+      "action": "account_linked",
+      "detail": "Conta Threads vinculada (modo demonstração).",
+      "createdAt": "2026-12-30T20:19:11.970Z"
+    },
+    {
+      "id": "log_f2e79e18d0bfabfe",
+      "userId": "usr_8937615e52f80cd0",
+      "action": "user_register",
+      "detail": "Novo cadastro na demo gratuita: upload_test_pub5_1798661951882@avatix.test",
+      "createdAt": "2026-12-30T20:19:11.953Z"
+    },
+    {
+      "id": "log_28060b039dde8661",
+      "userId": "usr_c7cd6475cebea4b5",
+      "action": "media_upload",
+      "detail": "Arquivo pub5_test_5mb.mp4 (5.0 MB) salvo em partes com criptografia AES-256-GCM.",
+      "createdAt": "2026-12-30T20:18:55.334Z"
+    },
+    {
+      "id": "log_374b6ecbdfd850bb",
+      "userId": "usr_c7cd6475cebea4b5",
+      "action": "account_linked",
+      "detail": "Conta Threads vinculada (modo demonstração).",
+      "createdAt": "2026-12-30T20:18:55.204Z"
+    },
+    {
+      "id": "log_ac7080ef4c3f8bd8",
+      "userId": "usr_c7cd6475cebea4b5",
+      "action": "user_register",
+      "detail": "Novo cadastro na demo gratuita: upload_test_pub5_1798661935115@avatix.test",
+      "createdAt": "2026-12-30T20:18:55.187Z"
+    },
+    {
+      "id": "log_d8b7fe9ae163be90",
+      "userId": "usr_7d47b686cb671839",
+      "action": "account_linked",
+      "detail": "Conta Threads vinculada (modo demonstração).",
+      "createdAt": "2026-12-30T20:18:40.940Z"
+    },
+    {
+      "id": "log_ab927f08dec80e6d",
+      "userId": "usr_7d47b686cb671839",
+      "action": "user_register",
+      "detail": "Novo cadastro na demo gratuita: upload_test_pub5_1798661920837@avatix.test",
+      "createdAt": "2026-12-30T20:18:40.914Z"
+    },
     {
       "id": "log_ff78e72c07c08c62",
       "userId": "u_admin_1",
@@ -592,6 +705,42 @@
     "lastProcessedCount": 0,
     "recentRuns": [
       {
+        "ranAt": "2026-12-30T20:19:38.985Z",
+        "trigger": "startup_recovery",
+        "dueCount": 0,
+        "processedCount": 0,
+        "succeededCount": 0,
+        "partialCount": 0,
+        "failedCount": 0
+      },
+      {
+        "ranAt": "2026-12-30T20:17:02.304Z",
+        "trigger": "startup_recovery",
+        "dueCount": 0,
+        "processedCount": 0,
+        "succeededCount": 0,
+        "partialCount": 0,
+        "failedCount": 0
+      },
+      {
+        "ranAt": "2026-12-30T20:15:16.049Z",
+        "trigger": "startup_recovery",
+        "dueCount": 0,
+        "processedCount": 0,
+        "succeededCount": 0,
+        "partialCount": 0,
+        "failedCount": 0
+      },
+      {
+        "ranAt": "2026-12-30T20:10:15.885Z",
+        "trigger": "startup_recovery",
+        "dueCount": 0,
+        "processedCount": 0,
+        "succeededCount": 0,
+        "partialCount": 0,
+        "failedCount": 0
+      },
+      {
         "ranAt": "2026-12-30T18:29:27.610Z",
         "trigger": "startup_recovery",
         "dueCount": 0,
@@ -655,8 +804,8 @@
         "failedCount": 0
       }
     ],
-    "nextRunAt": "2026-12-30T18:37:11.142Z",
-    "lastRunAt": "2026-12-30T18:36:56.141Z",
+    "nextRunAt": "2026-12-30T20:20:22.485Z",
+    "lastRunAt": "2026-12-30T20:20:07.485Z",
     "lastTrigger": "interval"
   },
   "lastKnownAppUrl": "https://ais-dev-ufrvokcn4hxco767bk2nvh-617682738099.us-east1.run.app"

@@ -18,6 +18,7 @@ import type {
   SchedulerRunLog,
   SocialProvider,
   StorageSummary,
+  UploadLimits,
   UsageBreakdown,
 } from '../src/types.ts';
 import { newId } from './crypto.ts';
@@ -28,6 +29,10 @@ export const LIFETIME_ADMIN_ACCESS_UNTIL = '2099-12-31T23:59:59.000Z';
 export const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const MEDIA_DIR = path.join(DATA_DIR, 'media');
 export const THUMBS_DIR = path.join(DATA_DIR, 'thumbs');
+export const UPLOADS_TMP_DIR = path.join(DATA_DIR, 'uploads_tmp');
+export const UPLOAD_CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB (8x below Cloud Run's 32 MB HTTP/1 limit)
+export const MAX_VIDEO_DURATION_SEC = 900; // 15 minutes
+export const DEFAULT_MAX_FILES_PER_BATCH = 100;
 const DB_PATH = path.join(DATA_DIR, 'db.json');
 
 export interface StoredUser extends PublicUser {
@@ -182,10 +187,11 @@ const DEFAULT_PLANS: Plan[] = [
     maxAccounts: 1,
     maxPostsPerMonth: 10,
     maxStorageMb: 250,
+    maxFileSizeMb: 100,
     features: [
       '1 conta de rede social vinculada',
       'Até 10 posts agendados por mês',
-      '250 MB de espaço temporário criptografado',
+      '250 MB de espaço temporário criptografado (até 100 MB por arquivo)',
       'Exclusão automática do original após publicar',
     ],
     isDemo: true,
@@ -198,10 +204,11 @@ const DEFAULT_PLANS: Plan[] = [
     maxAccounts: 6,
     maxPostsPerMonth: 120,
     maxStorageMb: 5000,
+    maxFileSizeMb: 150,
     features: [
       'Até 6 contas vinculadas (todas as redes)',
       'Até 120 posts agendados por mês',
-      '5 GB de espaço temporário criptografado',
+      '5 GB de espaço temporário criptografado (até 150 MB por arquivo)',
       'Importação do Google Drive opcional',
       'Legenda personalizada por rede e hashtags salvas',
     ],
@@ -215,10 +222,11 @@ const DEFAULT_PLANS: Plan[] = [
     maxAccounts: 18,
     maxPostsPerMonth: 400,
     maxStorageMb: 20000,
+    maxFileSizeMb: 200,
     features: [
       'Até 18 contas vinculadas',
       'Até 400 posts agendados por mês',
-      '20 GB de espaço temporário criptografado',
+      '20 GB de espaço temporário criptografado (até 200 MB por arquivo)',
       'Reenvio automático com espera inteligente',
       'Histórico com miniatura, link e métricas básicas',
     ],
@@ -229,6 +237,7 @@ const DEFAULT_PLANS: Plan[] = [
 function ensureDirs(): void {
   fs.mkdirSync(MEDIA_DIR, { recursive: true });
   fs.mkdirSync(THUMBS_DIR, { recursive: true });
+  fs.mkdirSync(UPLOADS_TMP_DIR, { recursive: true });
 }
 
 function createEmptyDb(): Database {
@@ -356,6 +365,54 @@ export function getUserThumbsDir(userId: string): string {
   const dir = safeResolveInside(THUMBS_DIR, userId);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+export function getUserUploadTmpDir(userId: string): string {
+  if (!/^[a-zA-Z0-9_-]+$/.test(userId)) {
+    throw new Error('Identificador de cliente inválido');
+  }
+  const dir = safeResolveInside(UPLOADS_TMP_DIR, userId);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+export function resolvePlanMaxFileSizeMb(plan: Plan, isAdmin = false): number {
+  const explicit = typeof plan.maxFileSizeMb === 'number' && plan.maxFileSizeMb > 0 ? plan.maxFileSizeMb : 0;
+  let baseMb = explicit;
+  if (!baseMb) {
+    if (isAdmin) baseMb = 250;
+    else if (plan.id === 'agency') baseMb = 200;
+    else if (plan.id === 'pro') baseMb = 150;
+    else baseMb = 100;
+  }
+  const storageCapMb = Math.max(10, Math.floor(plan.maxStorageMb || 100));
+  return Math.min(baseMb, storageCapMb);
+}
+
+export function computeUploadLimits(
+  user: StoredUser,
+  plan: Plan,
+  storage: StorageSummary,
+  allowedImageMimes: string[],
+  allowedVideoMimes: string[],
+): UploadLimits {
+  const maxFileSizeMb = resolvePlanMaxFileSizeMb(plan, isLifetimeAdminUser(user));
+  const maxFileSizeBytes = maxFileSizeMb * 1024 * 1024;
+  return {
+    maxFileSizeMb,
+    maxFileSizeBytes,
+    maxVideoDurationSec: MAX_VIDEO_DURATION_SEC,
+    chunkSizeBytes: UPLOAD_CHUNK_SIZE_BYTES,
+    maxFilesPerBatch: DEFAULT_MAX_FILES_PER_BATCH,
+    allowedImageMimes,
+    allowedVideoMimes,
+    allowedExtensions: ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.mp4', '.mov', '.webm'],
+    storageLimitBytes: storage.limitBytes,
+    storageUsedBytes: storage.usedBytes,
+    storageRemainingBytes: Math.max(0, storage.limitBytes - storage.usedBytes),
+    storageLocationLabel:
+      'Armazenamento temporário criptografado (AES-256-GCM) no servidor em partes de 4 MB, removido automaticamente após publicar em todas as redes selecionadas.',
+  };
 }
 
 export function toMonthKeyInSaoPaulo(isoOrDate: string | Date): string {
@@ -573,10 +630,11 @@ export function getUserPlan(user: StoredUser): Plan {
       maxAccounts: 999,
       maxPostsPerMonth: 99999,
       maxStorageMb: 100000,
+      maxFileSizeMb: 250,
       features: [
         'Contas sociais liberadas sem limite prático',
         'Agendamento ilimitado de posts por mês',
-        '100 GB de espaço temporário criptografado',
+        '100 GB de espaço temporário criptografado (até 250 MB por arquivo)',
         'Painel Admin Avatix, MCP e todas as integrações liberadas vitaliciamente',
       ],
       isDemo: false,

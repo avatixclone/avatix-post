@@ -290,6 +290,43 @@ export async function storageUploadEncrypted(
   }
 }
 
+export async function storageUploadEncryptedStream(
+  idToken: string,
+  objectPath: string,
+  filePath: string,
+): Promise<boolean> {
+  try {
+    const fsModule = await import('node:fs');
+    const stat = await fsModule.promises.stat(filePath);
+    if (!stat.isFile() || stat.size === 0) return false;
+    const { storageBucket } = getEndpoints();
+    const cleanPath = objectPath.replace(/^\/+/, '');
+    const url = `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(storageBucket)}/o?name=${encodeURIComponent(cleanPath)}`;
+    const nodeStream = fsModule.createReadStream(filePath, { highWaterMark: 256 * 1024 });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 180_000);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Firebase ${idToken}`,
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(stat.size),
+        },
+        body: nodeStream as unknown as BodyInit,
+        signal: controller.signal,
+        // Required by Node/undici for streaming request bodies
+        duplex: 'half',
+      } as RequestInit);
+      return res.ok;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return false;
+  }
+}
+
 export async function storageDownloadEncrypted(
   idToken: string,
   objectPath: string,

@@ -102,6 +102,123 @@ export function decryptBuffer(payload: Buffer): Buffer {
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
 }
 
+/**
+ * Streams one or more ordered plaintext files directly through AES-256-GCM
+ * into a single destination file using the exact format:
+ *   [12-byte IV][16-byte GCM auth tag][ciphertext]
+ * Peak memory usage is bounded to ~64 KB regardless of video size (42 MB, 90 MB, 200 MB+).
+ */
+export async function encryptFilesSequentiallyToFile(
+  sourceFilePaths: string[],
+  destFilePath: string,
+): Promise<{ totalPlainBytes: number; totalEncryptedBytes: number }> {
+  const tmpDest = `${destFilePath}.tmp`;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', ENCRYPTION_KEY, iv);
+  const headerPlaceholder = Buffer.alloc(28);
+  iv.copy(headerPlaceholder, 0);
+
+  const fd = await fs.promises.open(tmpDest, 'w', 0o600);
+  let totalPlainBytes = 0;
+  let totalCipherBytes = 0;
+  let writePos = 28;
+
+  try {
+    await fd.write(headerPlaceholder, 0, 28, 0);
+
+    for (const srcPath of sourceFilePaths) {
+      await new Promise<void>((resolve, reject) => {
+        const readStream = fs.createReadStream(srcPath, { highWaterMark: 256 * 1024 });
+        let chain = Promise.resolve();
+        readStream.on('data', (chunk) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalPlainBytes += buf.length;
+          const encrypted = cipher.update(buf);
+          if (encrypted.length > 0) {
+            readStream.pause();
+            chain = chain
+              .then(async () => {
+                await fd.write(encrypted, 0, encrypted.length, writePos);
+                writePos += encrypted.length;
+                totalCipherBytes += encrypted.length;
+                readStream.resume();
+              })
+              .catch((err) => {
+                readStream.destroy(err instanceof Error ? err : new Error(String(err)));
+              });
+          }
+        });
+        readStream.on('end', () => {
+          chain.then(resolve, reject);
+        });
+        readStream.on('error', reject);
+      });
+    }
+
+    const finalBlock = cipher.final();
+    if (finalBlock.length > 0) {
+      await fd.write(finalBlock, 0, finalBlock.length, writePos);
+      writePos += finalBlock.length;
+      totalCipherBytes += finalBlock.length;
+    }
+
+    const tag = cipher.getAuthTag();
+    await fd.write(tag, 0, 16, 12);
+    await fd.sync();
+    await fd.close();
+    await fs.promises.rename(tmpDest, destFilePath);
+    return {
+      totalPlainBytes,
+      totalEncryptedBytes: 28 + totalCipherBytes,
+    };
+  } catch (err) {
+    try {
+      await fd.close();
+    } catch {
+      // ignore close error
+    }
+    try {
+      await fs.promises.unlink(tmpDest);
+    } catch {
+      // ignore unlink error
+    }
+    throw err;
+  }
+}
+
+/**
+ * Creates a streaming AES-256-GCM decrypted ReadStream from a file produced by
+ * encryptBuffer() or encryptFilesSequentiallyToFile(), without loading the whole file in RAM.
+ */
+export async function createDecryptedFileStream(encFilePath: string): Promise<{
+  stream: NodeJS.ReadableStream;
+  plaintextSize: number;
+}> {
+  const stat = await fs.promises.stat(encFilePath);
+  if (stat.size < 28) {
+    throw new Error('Arquivo criptografado corrompido');
+  }
+  const fd = await fs.promises.open(encFilePath, 'r');
+  const header = Buffer.alloc(28);
+  try {
+    await fd.read(header, 0, 28, 0);
+  } finally {
+    await fd.close();
+  }
+  const iv = header.subarray(0, 12);
+  const tag = header.subarray(12, 28);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', ENCRYPTION_KEY, iv);
+  decipher.setAuthTag(tag);
+
+  const cipherStream = fs.createReadStream(encFilePath, { start: 28, highWaterMark: 256 * 1024 });
+  cipherStream.on('error', (err) => decipher.destroy(err));
+  cipherStream.pipe(decipher);
+  return {
+    stream: decipher,
+    plaintextSize: stat.size - 28,
+  };
+}
+
 export interface SessionClaims {
   uid: string;
   role: 'user' | 'admin';

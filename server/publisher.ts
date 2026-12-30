@@ -194,7 +194,7 @@ export async function publishPostById(
   post.updatedAt = new Date().toISOString();
 
   const mediaBuffer = await loadDecryptedMediaBuffer(media, options?.firebaseIdToken);
-  if (mediaBuffer) {
+  if (mediaBuffer && mediaBuffer.length <= 15 * 1024 * 1024) {
     cacheTemporarySignedMedia(media.id, mediaBuffer, media.mimeType || 'image/jpeg');
   }
 
