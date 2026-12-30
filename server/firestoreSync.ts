@@ -12,6 +12,8 @@ import {
   storageUploadEncrypted,
 } from './firestoreRest.ts';
 import {
+  ADMIN_EMAIL,
+  applyLifetimeAdminPrivileges,
   getDb,
   saveDb,
   type StoredAccount,
@@ -23,7 +25,6 @@ import {
   type StoredUser,
 } from './store.ts';
 
-const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'comercial@avatix.com.br').trim().toLowerCase();
 const CHUNK_RAW_BYTES = 480 * 1024; // ~640 KB base64 < 800 KB Firestore rule cap
 const MAX_CHUNKS_FALLBACK = 12; // ~5.7 MB fallback when Cloud Storage bucket is unavailable
 
@@ -201,6 +202,7 @@ export async function ensureAndHydrateUserFromFirestore(
       createdAt: now,
       lgpdConsentAt: now,
     };
+    applyLifetimeAdminPrivileges(newUser);
     await fsCreateDoc(idToken, `users/${uid}`, buildUserDocPayload(newUser), ['createdAt', 'updatedAt']);
 
     const starterHashtag: StoredHashtag = {
@@ -253,6 +255,16 @@ export async function ensureAndHydrateUserFromFirestore(
     createdAt: userDoc.createdAt || now,
     lgpdConsentAt: userDoc.lgpdConsentAt || now,
   };
+
+  if (applyLifetimeAdminPrivileges(storedUser)) {
+    await fsUpdateDoc(idToken, `users/${uid}`, {
+      role: storedUser.role,
+      planId: storedUser.planId,
+      subscriptionStatus: storedUser.subscriptionStatus,
+      cancelAtPeriodEnd: false,
+      accessUntil: storedUser.accessUntil,
+    });
+  }
 
   // Replace this user's working slice with authoritative Firestore records
   db.users = db.users.filter((u) => u.id !== uid);

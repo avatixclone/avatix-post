@@ -158,7 +158,8 @@ export const Workspace: React.FC<WorkspaceProps> = ({
             </button>
             <div className="hidden items-center gap-3 text-sm text-[#584E6E] lg:flex">
               <span className="font-mono text-xs tabular-nums" title={dashboard.usage.ruleText}>
-                {dashboard.usage.currentMonthCount}/{dashboard.plan.maxPostsPerMonth} neste mês
+                {dashboard.usage.currentMonthCount}/
+                {dashboard.plan.maxPostsPerMonth >= 99999 ? '∞' : dashboard.plan.maxPostsPerMonth} neste mês
                 {dashboard.usage.nextMonthsCount > 0
                   ? ` · +${dashboard.usage.nextMonthsCount} próximo(s) mês(es)`
                   : ''}

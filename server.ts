@@ -38,11 +38,13 @@ import {
   getProviderEnv,
 } from './server/oauth.ts';
 import {
+  ADMIN_EMAIL,
   APP_TIMEZONE,
   DATA_DIR,
   MEDIA_DIR,
   THUMBS_DIR,
   addAuditLog,
+  applyLifetimeAdminPrivileges,
   computeStorageSummary,
   computeUsageBreakdown,
   countPostsInMonth,
@@ -51,6 +53,7 @@ import {
   getUserMediaDir,
   getUserPlan,
   getUserThumbsDir,
+  isLifetimeAdminUser,
   safeResolveInside,
   saveDb,
   toMonthKeyInSaoPaulo,
@@ -99,8 +102,6 @@ const ALLOWED_PROVIDERS: SocialProvider[] = [
 const ALLOWED_IMAGE_MIMES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 const ALLOWED_VIDEO_MIMES = ['video/mp4', 'video/quicktime', 'video/webm'];
 const ALLOWED_MIMES = [...ALLOWED_IMAGE_MIMES, ...ALLOWED_VIDEO_MIMES];
-
-const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'comercial@avatix.com.br').trim().toLowerCase();
 
 interface AuthedRequest extends Request {
   user?: StoredUser;
@@ -511,6 +512,7 @@ async function bootstrapServer() {
       createdAt: now,
       lgpdConsentAt: now,
     };
+    applyLifetimeAdminPrivileges(user);
 
     db.users.push(user);
     // Starter saved hashtag group for faster onboarding
@@ -540,6 +542,9 @@ async function bootstrapServer() {
     if (!user || !verifyPassword(password, user.passwordHash)) {
       res.status(401).json({ error: 'E-mail ou senha incorretos.' });
       return;
+    }
+    if (applyLifetimeAdminPrivileges(user)) {
+      saveDb();
     }
     const token = signSessionToken({ uid: user.id, role: user.role });
     setSessionCookie(res, token);
@@ -627,6 +632,7 @@ async function bootstrapServer() {
       } else {
         addAuditLog('user_login_google', `Login via Google: ${profile.email}`, user.id);
       }
+      applyLifetimeAdminPrivileges(user);
       saveDb();
 
       const token = signSessionToken({ uid: user.id, role: user.role });
@@ -1590,6 +1596,10 @@ async function bootstrapServer() {
 
   app.post('/api/subscription/cancel', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
+    if (isLifetimeAdminUser(user)) {
+      res.status(400).json({ error: 'A conta administrativa vitalícia não possui assinatura recorrente para cancelar.' });
+      return;
+    }
     if (user.planId === 'free' || user.subscriptionStatus !== 'active') {
       res.status(400).json({ error: 'Você não possui assinatura paga ativa para cancelar.' });
       return;

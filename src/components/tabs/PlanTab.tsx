@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Bot, Check, CreditCard, Download, QrCode, Trash2 } from 'lucide-react';
 import type { DashboardSnapshot, PublicPayment } from '../../types';
-import { apiRequest, formatCurrencyBRL, formatDateTimePtBr, getAuthToken } from '../../lib/api';
+import { apiRequest, formatCurrencyBRL, formatDateTimePtBr, getBearerToken } from '../../lib/api';
 
 interface PlanTabProps {
   dashboard: DashboardSnapshot;
@@ -65,7 +65,7 @@ export const PlanTab: React.FC<PlanTabProps> = ({
   const handleExportLgpd = async () => {
     setError('');
     try {
-      const token = getAuthToken();
+      const token = await getBearerToken();
       const res = await fetch('/api/lgpd/export', {
         credentials: 'include',
         headers: token ? { Authorization: `Bearer ${token}` } : undefined,
@@ -123,14 +123,18 @@ export const PlanTab: React.FC<PlanTabProps> = ({
             <p className="mt-1 text-sm text-[#584E6E]">
               Status:{' '}
               <strong className="text-[#140B24]">
-                {dashboard.user.subscriptionStatus === 'active'
-                  ? dashboard.user.cancelAtPeriodEnd
-                    ? `Cancelamento agendado (acesso até ${dashboard.user.accessUntil ? formatDateTimePtBr(dashboard.user.accessUntil) : 'fim do ciclo'})`
-                    : 'Assinatura ativa'
-                  : 'Demo gratuita sem cartão'}
+                {dashboard.user.role === 'admin'
+                  ? 'Acesso vitalício liberado (Admin Avatix)'
+                  : dashboard.user.subscriptionStatus === 'active'
+                    ? dashboard.user.cancelAtPeriodEnd
+                      ? `Cancelamento agendado (acesso até ${dashboard.user.accessUntil ? formatDateTimePtBr(dashboard.user.accessUntil) : 'fim do ciclo'})`
+                      : 'Assinatura ativa'
+                    : 'Demo gratuita sem cartão'}
               </strong>
             </p>
-            {dashboard.user.subscriptionStatus === 'active' && !dashboard.user.cancelAtPeriodEnd && (
+            {dashboard.user.role !== 'admin' &&
+              dashboard.user.subscriptionStatus === 'active' &&
+              !dashboard.user.cancelAtPeriodEnd && (
               <button
                 type="button"
                 disabled={busy}
@@ -142,9 +146,11 @@ export const PlanTab: React.FC<PlanTabProps> = ({
             )}
           </div>
           <p className="font-mono text-2xl font-bold text-[#140B24] tabular-nums">
-            {dashboard.plan.priceMonthlyCents === 0
-              ? 'R$ 0/mês'
-              : `${formatCurrencyBRL(dashboard.plan.priceMonthlyCents)}/mês`}
+            {dashboard.user.role === 'admin'
+              ? 'Vitalício'
+              : dashboard.plan.priceMonthlyCents === 0
+                ? 'R$ 0/mês'
+                : `${formatCurrencyBRL(dashboard.plan.priceMonthlyCents)}/mês`}
           </p>
         </div>
 
@@ -153,13 +159,14 @@ export const PlanTab: React.FC<PlanTabProps> = ({
             <p className="text-xs text-[#584E6E]">Contas sociais</p>
             <p className="mt-0.5 font-mono font-bold text-[#140B24] tabular-nums">
               {dashboard.accounts.filter((a) => a.provider !== 'google_drive').length} /{' '}
-              {dashboard.plan.maxAccounts}
+              {dashboard.plan.maxAccounts >= 999 ? 'Ilimitado' : dashboard.plan.maxAccounts}
             </p>
           </div>
           <div>
             <p className="text-xs text-[#584E6E]">Posts neste mês ({dashboard.usage.currentMonthLabel})</p>
             <p className="mt-0.5 font-mono font-bold text-[#140B24] tabular-nums">
-              {dashboard.usage.currentMonthCount} / {dashboard.plan.maxPostsPerMonth}
+              {dashboard.usage.currentMonthCount} /{' '}
+              {dashboard.plan.maxPostsPerMonth >= 99999 ? 'Ilimitado' : dashboard.plan.maxPostsPerMonth}
             </p>
             {dashboard.usage.nextMonthsCount > 0 && (
               <p className="text-[11px] text-[#584E6E]">+{dashboard.usage.nextMonthsCount} mês(es) futuro(s)</p>

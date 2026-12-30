@@ -34,6 +34,18 @@ export function getAuthToken(): string | null {
   return memoryToken || readStoredToken();
 }
 
+export async function getBearerToken(): Promise<string | null> {
+  if (firebaseTokenProvider) {
+    try {
+      const fbToken = await firebaseTokenProvider();
+      if (fbToken) return fbToken;
+    } catch {
+      // ignore
+    }
+  }
+  return getAuthToken();
+}
+
 export async function apiRequest<T>(
   path: string,
   options: RequestInit = {},
@@ -42,17 +54,7 @@ export async function apiRequest<T>(
   headers.set('X-Requested-With', 'AvatixPost');
 
   if (!headers.has('Authorization')) {
-    let resolvedToken: string | null = null;
-    if (firebaseTokenProvider) {
-      try {
-        resolvedToken = await firebaseTokenProvider();
-      } catch {
-        resolvedToken = null;
-      }
-    }
-    if (!resolvedToken) {
-      resolvedToken = getAuthToken();
-    }
+    const resolvedToken = await getBearerToken();
     if (resolvedToken) {
       headers.set('Authorization', `Bearer ${resolvedToken}`);
     }

@@ -78,6 +78,33 @@
   "payments": [],
   "auditLogs": [
     {
+      "id": "log_84ef027142ce0c53",
+      "action": "lgpd_delete",
+      "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
+      "createdAt": "2026-12-30T04:10:09.706Z"
+    },
+    {
+      "id": "log_316f89b872756f1a",
+      "userId": "usr_b65ea4584f9eb6f3",
+      "action": "account_linked",
+      "detail": "Conta Threads vinculada (OAuth).",
+      "createdAt": "2026-12-30T04:10:09.695Z"
+    },
+    {
+      "id": "log_20bea51666642b1f",
+      "userId": "usr_b65ea4584f9eb6f3",
+      "action": "account_linked",
+      "detail": "Conta Instagram vinculada (OAuth).",
+      "createdAt": "2026-12-30T04:10:09.688Z"
+    },
+    {
+      "id": "log_838a9fdffad003ff",
+      "userId": "usr_b65ea4584f9eb6f3",
+      "action": "user_register",
+      "detail": "Novo cadastro na demo gratuita: comercial@avatix.com.br",
+      "createdAt": "2026-12-30T04:10:09.645Z"
+    },
+    {
       "id": "log_e82ae22babafa886",
       "action": "lgpd_delete",
       "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",

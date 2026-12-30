@@ -165,7 +165,8 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
               <strong>modo demonstração</strong> para você validar o fluxo completo.
             </p>
             <p className="mt-2 font-mono text-xs text-[#5B21B6] tabular-nums">
-              Contas sociais usadas: {socialCount} / {dashboard.plan.maxAccounts} ({dashboard.plan.name})
+              Contas sociais usadas: {socialCount} /{' '}
+              {dashboard.plan.maxAccounts >= 999 ? 'Ilimitado' : dashboard.plan.maxAccounts} ({dashboard.plan.name})
             </p>
             <p className="mt-1 font-mono text-[11px] text-[#584E6E]">
               Callback OAuth geral: {dashboard.oauthCallbackUrl}

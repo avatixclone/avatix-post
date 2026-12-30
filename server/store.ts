@@ -21,6 +21,8 @@ import type {
 import { newId } from './crypto.ts';
 
 export const APP_TIMEZONE = 'America/Sao_Paulo';
+export const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'comercial@avatix.com.br').trim().toLowerCase();
+export const LIFETIME_ADMIN_ACCESS_UNTIL = '2099-12-31T23:59:59.000Z';
 export const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const MEDIA_DIR = path.join(DATA_DIR, 'media');
 export const THUMBS_DIR = path.join(DATA_DIR, 'thumbs');
@@ -234,6 +236,11 @@ export function getDb(): Database {
       if (!Array.isArray(cachedDb.mcpLogs)) cachedDb.mcpLogs = [];
       if (!Array.isArray(cachedDb.auditLogs)) cachedDb.auditLogs = [];
       if (!Array.isArray(cachedDb.processedWebhookIds)) cachedDb.processedWebhookIds = [];
+      let upgradedAdmin = false;
+      for (const u of cachedDb.users) {
+        if (applyLifetimeAdminPrivileges(u)) upgradedAdmin = true;
+      }
+      if (upgradedAdmin) saveDb();
       return cachedDb;
     } catch {
       cachedDb = createEmptyDb();
@@ -442,8 +449,56 @@ export function computeStorageSummary(userId: string, plan: Plan): StorageSummar
   };
 }
 
+export function isLifetimeAdminUser(user: Pick<StoredUser, 'email' | 'role'>): boolean {
+  return user.email.trim().toLowerCase() === ADMIN_EMAIL || user.role === 'admin';
+}
+
+export function applyLifetimeAdminPrivileges(user: StoredUser): boolean {
+  if (user.email.trim().toLowerCase() !== ADMIN_EMAIL) return false;
+  let changed = false;
+  if (user.role !== 'admin') {
+    user.role = 'admin';
+    changed = true;
+  }
+  if (user.planId !== 'agency') {
+    user.planId = 'agency';
+    changed = true;
+  }
+  if (user.subscriptionStatus !== 'active') {
+    user.subscriptionStatus = 'active';
+    changed = true;
+  }
+  if (user.cancelAtPeriodEnd) {
+    user.cancelAtPeriodEnd = false;
+    changed = true;
+  }
+  if (user.accessUntil !== LIFETIME_ADMIN_ACCESS_UNTIL) {
+    user.accessUntil = LIFETIME_ADMIN_ACCESS_UNTIL;
+    changed = true;
+  }
+  return changed;
+}
+
 export function getUserPlan(user: StoredUser): Plan {
   const db = getDb();
+  if (isLifetimeAdminUser(user)) {
+    return {
+      id: 'agency',
+      name: 'Admin Vitalício',
+      subtitle: 'Acesso completo e vitalício Avatix Post',
+      priceMonthlyCents: 0,
+      maxAccounts: 999,
+      maxPostsPerMonth: 99999,
+      maxStorageMb: 100000,
+      features: [
+        'Contas sociais liberadas sem limite prático',
+        'Agendamento ilimitado de posts por mês',
+        '100 GB de espaço temporário criptografado',
+        'Painel Admin Avatix, MCP e todas as integrações liberadas vitaliciamente',
+      ],
+      isDemo: false,
+    };
+  }
   if (
     user.cancelAtPeriodEnd &&
     user.accessUntil &&

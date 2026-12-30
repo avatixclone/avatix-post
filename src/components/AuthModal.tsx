@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { signInWithPopup } from 'firebase/auth';
-import { X } from 'lucide-react';
+import { Check, Copy, ExternalLink, X } from 'lucide-react';
 import { auth, googleProvider } from '../firebase';
+import firebaseConfig from '../../firebase-applet-config.json';
 import type { DashboardSnapshot } from '../types';
 import { apiRequest, setAuthToken } from '../lib/api';
 import { BrandMark } from './BrandMark';
@@ -26,10 +27,24 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [password, setPassword] = useState('');
   const [lgpdConsent, setLgpdConsent] = useState(true);
   const [error, setError] = useState('');
+  const [unauthorizedHost, setUnauthorizedHost] = useState('');
+  const [copiedHost, setCopiedHost] = useState(false);
   const [loading, setLoading] = useState(false);
+
+  const handleCopyHost = async () => {
+    if (!unauthorizedHost) return;
+    try {
+      await navigator.clipboard.writeText(unauthorizedHost);
+      setCopiedHost(true);
+      window.setTimeout(() => setCopiedHost(false), 2000);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   const handleGoogleLogin = async () => {
     setError('');
+    setUnauthorizedHost('');
     if (mode === 'register' && !lgpdConsent) {
       setError('É necessário aceitar os Termos de Uso e a Política de Privacidade (LGPD).');
       return;
@@ -51,8 +66,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           ? String((err as { code?: unknown }).code || '')
           : '';
       if (code === 'auth/unauthorized-domain') {
+        const host = window.location.hostname;
+        setUnauthorizedHost(host);
         setError(
-          `Domínio "${window.location.hostname}" não autorizado no Firebase Auth. Adicione-o em Firebase Console → Authentication → Settings → Authorized domains.`,
+          `O domínio "${host}" precisa ser liberado no Firebase Auth para o login com Google funcionar aqui.`,
         );
       } else if (code === 'auth/popup-blocked') {
         setError('O navegador bloqueou a janela do Google. Libere pop-ups e tente novamente.');
@@ -68,6 +85,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setUnauthorizedHost('');
     setLoading(true);
     try {
       const endpoint = mode === 'register' ? '/api/auth/register' : '/api/auth/login';
@@ -87,8 +105,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#140B24]/70 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-md rounded-2xl border border-[#E4DFEE] bg-white p-6 sm:p-8">
+    <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#140B24]/70 p-4 backdrop-blur-sm">
+      <div className="my-auto max-h-[92vh] w-full max-w-md overflow-y-auto rounded-2xl border border-[#E4DFEE] bg-white p-6 sm:p-8">
         <div className="flex items-start justify-between gap-4">
           <div>
             <BrandMark className="mb-3" />
@@ -237,9 +255,41 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           )}
 
           {error && (
-            <p role="alert" className="rounded-xl bg-red-50 px-4 py-3 text-sm font-medium text-red-700">
-              {error}
-            </p>
+            <div role="alert" className="rounded-xl bg-red-50 px-4 py-3 text-sm font-medium text-red-700">
+              <p>{error}</p>
+              {unauthorizedHost && (
+                <div className="mt-2.5 space-y-2 border-t border-red-200 pt-2.5 text-xs font-normal text-red-900">
+                  <p>
+                    No Firebase Console, abra{' '}
+                    <strong>Authentication → Settings → Authorized domains</strong>, clique em{' '}
+                    <strong>Add domain</strong> e adicione{' '}
+                    <code className="rounded bg-white px-1.5 py-0.5 font-mono font-semibold">
+                      {unauthorizedHost}
+                    </code>
+                    .
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyHost()}
+                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-xs font-semibold text-red-800 hover:bg-red-100"
+                    >
+                      {copiedHost ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                      {copiedHost ? 'Domínio copiado!' : `Copiar ${unauthorizedHost}`}
+                    </button>
+                    <a
+                      href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[#5B21B6] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#4C1D95]"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      Abrir Firebase Auth
+                    </a>
+                  </div>
+                </div>
+              )}
+            </div>
           )}
 
           <button
