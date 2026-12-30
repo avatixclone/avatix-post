@@ -79,9 +79,14 @@ export function getProviderEnv(provider: OAuthPurpose): {
   clientId: string;
   clientSecret: string;
 } {
-  if (provider === 'instagram' || provider === 'facebook' || provider === 'threads') {
+  if (provider === 'instagram' || provider === 'facebook') {
     const clientId = process.env.META_APP_ID?.trim() || '';
     const clientSecret = process.env.META_APP_SECRET?.trim() || '';
+    return { configured: Boolean(clientId && clientSecret), clientId, clientSecret };
+  }
+  if (provider === 'threads') {
+    const clientId = process.env.THREADS_APP_ID?.trim() || '';
+    const clientSecret = process.env.THREADS_APP_SECRET?.trim() || '';
     return { configured: Boolean(clientId && clientSecret), clientId, clientSecret };
   }
   if (provider === 'tiktok') {
@@ -114,7 +119,9 @@ export function buildAuthorizationUrl(params: {
       reason:
         params.provider === 'google_login'
           ? 'Entrar com Google exige GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET configurados no servidor.'
-          : 'Credenciais OAuth de produção ainda não configuradas neste servidor (aprovação externa pendente). Use o modo demonstração sinalizado para testar.',
+          : params.provider === 'threads'
+            ? 'Threads usa ID próprio da Meta (THREADS_APP_ID e THREADS_APP_SECRET, separado do META_APP_ID). Adicione nos Secrets para OAuth real ou use o modo demonstração.'
+            : 'Credenciais OAuth de produção ainda não configuradas neste servidor (aprovação externa pendente). Use o modo demonstração sinalizado para testar.',
     };
   }
 
@@ -163,7 +170,7 @@ export function buildAuthorizationUrl(params: {
       scope: 'threads_basic,threads_content_publish',
       state,
     });
-    url = `https://threads.net/oauth/authorize?${qs.toString()}`;
+    url = `https://www.threads.com/oauth/authorize?${qs.toString()}`;
   } else if (params.provider === 'tiktok') {
     const qs = new URLSearchParams({
       client_key: env.clientId,

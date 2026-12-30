@@ -1,5 +1,17 @@
 {
-  "users": [],
+  "users": [
+    {
+      "id": "usr_7f4785decfafc527",
+      "name": "Teste Threads",
+      "email": "threads-verify-1798600603907@example.com",
+      "passwordHash": "6eabf16046f713085efcd2fa2c401d89:9235a48559ab03019eecfbbe92fdac84513b157ff6c84ff467f89d90e0d8fe8f17f6881ca72bd81d9f98220adc06ac3d6dacb2c33a3ffb78f89adc5a32b31c8b",
+      "role": "user",
+      "planId": "free",
+      "subscriptionStatus": "demo",
+      "createdAt": "2026-12-30T03:16:43.929Z",
+      "lgpdConsentAt": "2026-12-30T03:16:43.929Z"
+    }
+  ],
   "plans": [
     {
       "id": "free",
@@ -55,9 +67,62 @@
   "accounts": [],
   "media": [],
   "posts": [],
-  "hashtags": [],
+  "hashtags": [
+    {
+      "id": "ht_69be1c80519934d2",
+      "userId": "usr_7f4785decfafc527",
+      "name": "Pequeno negócio BR",
+      "tags": "#pequenonegocio #empreendedorismo #novidades #dicas #brasil"
+    }
+  ],
   "payments": [],
   "auditLogs": [
+    {
+      "id": "log_3c007b90fa39e933",
+      "action": "lgpd_delete",
+      "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
+      "createdAt": "2026-12-30T03:17:34.134Z"
+    },
+    {
+      "id": "log_d791eeda8ec313c7",
+      "userId": "usr_4980c41b63c3ffb5",
+      "action": "user_register",
+      "detail": "Novo cadastro na demo gratuita: threads-probe-1798600654030@example.com",
+      "createdAt": "2026-12-30T03:17:34.115Z"
+    },
+    {
+      "id": "log_c6784fbacc3d081c",
+      "action": "lgpd_delete",
+      "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
+      "createdAt": "2026-12-30T03:17:19.826Z"
+    },
+    {
+      "id": "log_d3037278d882b496",
+      "userId": "usr_1baa5ace4eb5e287",
+      "action": "user_register",
+      "detail": "Novo cadastro na demo gratuita: threads-verify2-1798600639728@example.com",
+      "createdAt": "2026-12-30T03:17:19.804Z"
+    },
+    {
+      "id": "log_e5872cf1dffb7051",
+      "action": "lgpd_delete",
+      "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
+      "createdAt": "2026-12-30T03:16:55.409Z"
+    },
+    {
+      "id": "log_633aae2b2a8a34cb",
+      "userId": "usr_3a97757c86e1ff51",
+      "action": "user_register",
+      "detail": "Novo cadastro na demo gratuita: threads-verify-1798600615265@example.com",
+      "createdAt": "2026-12-30T03:16:55.378Z"
+    },
+    {
+      "id": "log_23969d1729003187",
+      "userId": "usr_7f4785decfafc527",
+      "action": "user_register",
+      "detail": "Novo cadastro na demo gratuita: threads-verify-1798600603907@example.com",
+      "createdAt": "2026-12-30T03:16:44.010Z"
+    },
     {
       "id": "log_3b404c2a1d290911",
       "action": "lgpd_delete",

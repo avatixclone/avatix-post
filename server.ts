@@ -178,14 +178,15 @@ function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): vo
 }
 
 function getOauthStatus(): Record<SocialProvider, { configured: boolean; approvalRequired: boolean }> {
-  const metaOk = Boolean(process.env.META_APP_ID && process.env.META_APP_SECRET);
-  const tiktokOk = Boolean(process.env.TIKTOK_CLIENT_KEY && process.env.TIKTOK_CLIENT_SECRET);
-  const googleOk = Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
-  const linkedinOk = Boolean(process.env.LINKEDIN_CLIENT_ID && process.env.LINKEDIN_CLIENT_SECRET);
+  const metaOk = Boolean(process.env.META_APP_ID?.trim() && process.env.META_APP_SECRET?.trim());
+  const threadsOk = Boolean(process.env.THREADS_APP_ID?.trim() && process.env.THREADS_APP_SECRET?.trim());
+  const tiktokOk = Boolean(process.env.TIKTOK_CLIENT_KEY?.trim() && process.env.TIKTOK_CLIENT_SECRET?.trim());
+  const googleOk = Boolean(process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim());
+  const linkedinOk = Boolean(process.env.LINKEDIN_CLIENT_ID?.trim() && process.env.LINKEDIN_CLIENT_SECRET?.trim());
   return {
     instagram: { configured: metaOk, approvalRequired: true },
     facebook: { configured: metaOk, approvalRequired: true },
-    threads: { configured: metaOk, approvalRequired: true },
+    threads: { configured: threadsOk, approvalRequired: true },
     tiktok: { configured: tiktokOk, approvalRequired: true },
     youtube: { configured: googleOk, approvalRequired: true },
     linkedin: { configured: linkedinOk, approvalRequired: true },
