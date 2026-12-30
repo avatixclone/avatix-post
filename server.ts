@@ -789,8 +789,8 @@ async function bootstrapServer() {
         lastCheckedAt: now.toISOString(),
         createdAt: now.toISOString(),
       };
-      db.accounts.push(account);
       await persistAccountToFirestore(entry.firebaseIdToken, account, true);
+      db.accounts.push(account);
       addAuditLog('account_oauth', `Conta ${PROVIDER_META[entry.provider].shortName} conectada via OAuth oficial.`, entry.userId);
       saveDb();
       renderHtml('OAUTH_AUTH_SUCCESS', 'Conta conectada com sucesso. Esta janela será fechada.');
