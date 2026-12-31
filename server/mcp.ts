@@ -9,12 +9,30 @@ import {
   type McpScope,
   type SocialProvider,
 } from '../src/types.ts';
-import { encryptBuffer, newId, timingSafeEqualString } from './crypto.ts';
+import { encryptBuffer, encryptFilesSequentiallyToFile, newId, timingSafeEqualString } from './crypto.ts';
+import {
+  computeUploadedChunkSummary,
+  createChunkedUploadSession,
+  deleteUploadSessionDir,
+  finalizeChunkedUploadToMedia,
+  getChunkFilePath,
+  isValidUploadId,
+  readUploadMeta,
+  resolveSafeMimeType,
+  validateVideoDurationServer,
+  writeUploadMeta,
+} from './chunkedUpload.ts';
 import { publishPostById } from './publisher.ts';
+import {
+  adjustCampaignBudgetWithConfirmation,
+  buildAdsOverview,
+  changeCampaignStatusWithConfirmation,
+} from './ads.ts';
 import {
   APP_TIMEZONE,
   MEDIA_DIR,
   THUMBS_DIR,
+  UPLOAD_CHUNK_SIZE_BYTES,
   addAuditLog,
   addMcpAuditLog,
   computeStorageSummary,
@@ -24,6 +42,9 @@ import {
   getUserMediaDir,
   getUserPlan,
   getUserThumbsDir,
+  getUserUploadTmpDir,
+  isLifetimeAdminUser,
+  resolvePlanMaxFileSizeMb,
   safeResolveInside,
   saveDb,
   toMonthKeyInSaoPaulo,
@@ -38,7 +59,10 @@ const MCP_PROTOCOL_VERSION = '2025-03-26';
 const ALLOWED_IMAGE_MIMES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 const ALLOWED_VIDEO_MIMES = ['video/mp4', 'video/quicktime', 'video/webm'];
 const ALLOWED_MIMES = [...ALLOWED_IMAGE_MIMES, ...ALLOWED_VIDEO_MIMES];
-const MAX_MEDIA_BYTES = 80 * 1024 * 1024;
+
+function formatMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1).replace('.', ',')} MB`;
+}
 
 export function hashMcpSecret(secret: string): string {
   return crypto.createHash('sha256').update(secret, 'utf8').digest('hex');
@@ -158,71 +182,123 @@ function isPrivateOrBlockedIp(ip: string): boolean {
   return true;
 }
 
-async function fetchSafeRemoteMedia(mediaUrl: string): Promise<{
-  buffer: Buffer;
+async function downloadSafeRemoteMediaToDisk(params: {
+  mediaUrl: string;
+  destFilePath: string;
+  maxBytes: number;
+  planName: string;
+  maxFileSizeMb: number;
+  providedMime?: string;
+  providedFilename?: string;
+}): Promise<{
+  sizeBytes: number;
   mimeType: string;
   filename: string;
 }> {
   let parsed: URL;
   try {
-    parsed = new URL(mediaUrl);
+    parsed = new URL(params.mediaUrl);
   } catch {
     throw new Error('URL da mídia inválida.');
   }
 
-  if (parsed.protocol !== 'https:') {
+  const allowLocalTest = process.env.AVATIX_ALLOW_LOCAL_MEDIA_TEST === '1';
+  if (parsed.protocol !== 'https:' && !(allowLocalTest && parsed.protocol === 'http:')) {
     throw new Error('Por segurança, a URL temporária assinada deve usar HTTPS.');
   }
   const hostname = parsed.hostname.toLowerCase();
   if (
     !hostname ||
-    hostname === 'localhost' ||
-    hostname.endsWith('.local') ||
-    hostname.endsWith('.internal')
+    (!allowLocalTest &&
+      (hostname === 'localhost' || hostname.endsWith('.local') || hostname.endsWith('.internal')))
   ) {
     throw new Error('Host da URL não permitido.');
   }
 
-  if (net.isIP(hostname)) {
-    if (isPrivateOrBlockedIp(hostname)) {
-      throw new Error('Endereço IP privado ou local não permitido.');
-    }
-  } else {
-    const resolved = await dns.lookup(hostname, { all: true });
-    if (resolved.length === 0 || resolved.some((entry) => isPrivateOrBlockedIp(entry.address))) {
-      throw new Error('O domínio da URL aponta para um endereço de rede não permitido.');
+  if (!allowLocalTest) {
+    if (net.isIP(hostname)) {
+      if (isPrivateOrBlockedIp(hostname)) {
+        throw new Error('Endereço IP privado ou local não permitido.');
+      }
+    } else {
+      const resolved = await dns.lookup(hostname, { all: true });
+      if (resolved.length === 0 || resolved.some((entry) => isPrivateOrBlockedIp(entry.address))) {
+        throw new Error('O domínio da URL aponta para um endereço de rede não permitido.');
+      }
     }
   }
 
   const response = await fetch(parsed.toString(), {
     method: 'GET',
     redirect: 'error',
-    signal: AbortSignal.timeout(15_000),
+    signal: AbortSignal.timeout(180_000),
   });
   if (!response.ok) {
     throw new Error(`Falha ao baixar mídia assinada (HTTP ${response.status}).`);
   }
 
-  const contentTypeRaw = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-  if (!ALLOWED_MIMES.includes(contentTypeRaw)) {
-    throw new Error(`Tipo MIME não suportado na URL: ${contentTypeRaw || 'desconhecido'}.`);
+  const baseName = path.basename(params.providedFilename || parsed.pathname || '') || 'midia_mcp';
+  const headerMime = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  const resolvedMime =
+    (ALLOWED_MIMES.includes(headerMime) ? headerMime : null) ||
+    resolveSafeMimeType(baseName, params.providedMime);
+  if (!resolvedMime || !ALLOWED_MIMES.includes(resolvedMime)) {
+    throw new Error(
+      `Formato de mídia não suportado na URL (${headerMime || params.providedMime || 'desconhecido'}). Use JPG, PNG, WEBP, GIF, MP4, MOV ou WEBM.`,
+    );
   }
 
   const contentLength = Number(response.headers.get('content-length') || 0);
-  if (contentLength > MAX_MEDIA_BYTES) {
-    throw new Error('Arquivo excede o limite de 80 MB por mídia.');
+  if (Number.isFinite(contentLength) && contentLength > params.maxBytes) {
+    throw new Error(
+      `Arquivo acima do limite do plano ${params.planName} (${params.maxFileSizeMb} MB). Tamanho informado pela URL: ${formatMb(contentLength)}. Reduza o vídeo ou escolha um plano maior.`,
+    );
   }
 
-  const arrBuf = await response.arrayBuffer();
-  const buffer = Buffer.from(arrBuf);
-  if (buffer.length === 0 || buffer.length > MAX_MEDIA_BYTES) {
-    throw new Error('Arquivo vazio ou maior que 80 MB.');
+  if (!response.body) {
+    throw new Error('A URL assinada não retornou conteúdo de mídia.');
   }
 
-  const baseName = path.basename(parsed.pathname || '') || 'midia_mcp';
+  const outStream = fs.createWriteStream(params.destFilePath, { flags: 'w', mode: 0o600, highWaterMark: 256 * 1024 });
+  const reader = response.body.getReader();
+  let writtenBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      writtenBytes += value.byteLength;
+      if (writtenBytes > params.maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error(
+          `Arquivo excede o limite do plano ${params.planName} (${params.maxFileSizeMb} MB). Download interrompido após ${formatMb(writtenBytes)}.`,
+        );
+      }
+      const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      if (!outStream.write(chunk)) {
+        await new Promise<void>((resolve, reject) => {
+          outStream.once('drain', resolve);
+          outStream.once('error', reject);
+        });
+      }
+    }
+    await new Promise<void>((resolve, reject) => {
+      outStream.end((err?: Error | null) => (err ? reject(err) : resolve()));
+    });
+  } catch (err) {
+    outStream.destroy();
+    await fs.promises.unlink(params.destFilePath).catch(() => undefined);
+    throw err;
+  }
+
+  if (writtenBytes <= 0) {
+    await fs.promises.unlink(params.destFilePath).catch(() => undefined);
+    throw new Error('O arquivo baixado da URL está vazio.');
+  }
+
   return {
-    buffer,
-    mimeType: contentTypeRaw,
+    sizeBytes: writtenBytes,
+    mimeType: resolvedMime,
     filename: baseName.slice(0, 120),
   };
 }
@@ -278,27 +354,78 @@ export const MCP_TOOLS: McpToolDef[] = [
     name: 'subir_midia',
     requiredScope: 'schedule',
     description:
-      'Envia foto ou vídeo (via base64Content ou mediaUrl HTTPS assinada temporária) para o armazenamento isolado e criptografado do cliente, devolvendo mediaId, miniatura, tamanho e espaço restante.',
+      'Envia foto ou vídeo até o limite do plano (Demo 100 MB, Profissional 150 MB, Pequena empresa 200 MB, Admin 250 MB). Para arquivos > 15 MB, prefira mediaUrl HTTPS (streaming direto para disco) ou o envio em partes (iniciar_upload_midia + enviar_parte_midia + finalizar_upload_midia) para evitar HTTP 413.',
     inputSchema: {
       type: 'object',
       properties: {
-        filename: { type: 'string', description: 'Nome do arquivo, ex: foto_produto.jpg' },
+        filename: { type: 'string', description: 'Nome do arquivo, ex: video_reel.mp4' },
         mimeType: {
           type: 'string',
           description: 'Ex: image/jpeg, image/png, image/webp, video/mp4',
         },
         base64Content: {
           type: 'string',
-          description: 'Conteúdo binário em Base64 (opcional se mediaUrl for informado).',
+          description: 'Conteúdo binário em Base64 (ideal até ~15 MB; acima disso use mediaUrl ou upload em partes).',
         },
         mediaUrl: {
           type: 'string',
-          description: 'URL HTTPS temporária assinada da mídia (opcional se base64Content for informado).',
+          description: 'URL HTTPS temporária assinada da mídia (streaming direto para disco até o limite do plano).',
         },
         thumbnailBase64: {
           type: 'string',
           description: 'Miniatura JPEG em Base64 opcional (máx 300 KB).',
         },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'iniciar_upload_midia',
+    requiredScope: 'schedule',
+    description:
+      'Inicia ou retoma uma sessão de upload em partes de 4 MB via MCP (sem erro HTTP 413), aceitando vídeos grandes até o limite do plano (100/150/200/250 MB).',
+    inputSchema: {
+      type: 'object',
+      required: ['filename', 'totalBytes'],
+      properties: {
+        filename: { type: 'string', description: 'Nome do arquivo, ex: video_42mb.mp4' },
+        mimeType: { type: 'string', description: 'Ex: video/mp4, video/quicktime, video/webm, image/jpeg' },
+        totalBytes: { type: 'number', description: 'Tamanho exato do arquivo em bytes.' },
+        lastModified: { type: 'number', description: 'Timestamp opcional do arquivo para retomada segura.' },
+        width: { type: 'number' },
+        height: { type: 'number' },
+        durationSec: { type: 'number', description: 'Duração do vídeo em segundos (máx 900s).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'enviar_parte_midia',
+    requiredScope: 'schedule',
+    description:
+      'Envia uma parte (chunk) de até 4 MB em Base64 para uma sessão criada por iniciar_upload_midia.',
+    inputSchema: {
+      type: 'object',
+      required: ['uploadId', 'chunkIndex', 'base64Chunk'],
+      properties: {
+        uploadId: { type: 'string', description: 'ID retornado por iniciar_upload_midia.' },
+        chunkIndex: { type: 'number', description: 'Índice da parte começando em 0.' },
+        base64Chunk: { type: 'string', description: 'Bytes desta parte em Base64 (máx 4 MB binários).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'finalizar_upload_midia',
+    requiredScope: 'schedule',
+    description:
+      'Conclui o upload em partes, criptografa em streaming (AES-256-GCM) no disco do servidor, limpa os temporários e devolve o mediaId pronto para agendar_post.',
+    inputSchema: {
+      type: 'object',
+      required: ['uploadId'],
+      properties: {
+        uploadId: { type: 'string', description: 'ID retornado por iniciar_upload_midia.' },
+        thumbnailBase64: { type: 'string', description: 'Miniatura JPEG em Base64 opcional.' },
       },
       additionalProperties: false,
     },
@@ -502,6 +629,64 @@ export const MCP_TOOLS: McpToolDef[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'listar_anuncios',
+    requiredScope: 'read',
+    description:
+      'Lista contas de anúncio (Google Ads, Meta Ads, YouTube Ads) e campanhas isoladas por cliente. Nunca expõe tokens nem dados de cartão.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        client: { type: 'string', description: 'Filtro opcional de cliente (ex.: AVATIX, ALL).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'resumo_anuncios',
+    requiredScope: 'read',
+    description:
+      'Retorna resumo executivo de anúncios (hoje, 7d, 30d, CTR, CPC, conversões, CPA, saldo, melhor campanha e alertas). Somente leitura.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        client: { type: 'string', description: 'Filtro opcional de cliente (ex.: AVATIX, ALL).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'pausar_ativar_campanha',
+    requiredScope: 'schedule',
+    description:
+      'Pausa ou ativa uma campanha de anúncios. DESLIGADO por padrão nas chaves MCP: exige allowAdsActions=true na chave e confirmadoPeloDono=true.',
+    inputSchema: {
+      type: 'object',
+      required: ['campaignId', 'status', 'confirmadoPeloDono'],
+      properties: {
+        campaignId: { type: 'string' },
+        status: { type: 'string', enum: ['ACTIVE', 'PAUSED'] },
+        confirmadoPeloDono: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'ajustar_orcamento_campanha',
+    requiredScope: 'schedule',
+    description:
+      'Ajusta o orçamento diário de uma campanha (em centavos de BRL). DESLIGADO por padrão nas chaves MCP: exige allowAdsActions=true na chave e confirmadoPeloDono=true.',
+    inputSchema: {
+      type: 'object',
+      required: ['campaignId', 'dailyBudgetCents', 'confirmadoPeloDono'],
+      properties: {
+        campaignId: { type: 'string' },
+        dailyBudgetCents: { type: 'number' },
+        confirmadoPeloDono: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 export function authenticateMcpKey(req: Request): {
@@ -689,117 +874,202 @@ export async function executeMcpTool(params: {
       return { isError: false, payload: summary };
     }
 
-    case 'subir_midia': {
-      try {
-        let buffer: Buffer;
-        let mimeType = String(args.mimeType || '').trim().toLowerCase();
-        let filename = String(args.filename || '').trim();
+    case 'iniciar_upload_midia': {
+      const filename = path.basename(String(args.filename || '').trim()).slice(0, 120);
+      const totalBytes = Number(args.totalBytes || 0);
+      const durationSec = typeof args.durationSec === 'number' ? args.durationSec : undefined;
+      const mimeType = resolveSafeMimeType(filename, typeof args.mimeType === 'string' ? args.mimeType : undefined);
 
-        if (typeof args.mediaUrl === 'string' && args.mediaUrl.trim()) {
-          const remote = await fetchSafeRemoteMedia(args.mediaUrl.trim());
-          buffer = remote.buffer;
-          mimeType = mimeType || remote.mimeType;
-          filename = filename || remote.filename;
-        } else if (typeof args.base64Content === 'string' && args.base64Content.trim()) {
-          let rawB64 = args.base64Content.trim();
-          const dataUriMatch = rawB64.match(/^data:([^;]+);base64,(.*)$/s);
-          if (dataUriMatch) {
-            mimeType = mimeType || dataUriMatch[1].toLowerCase();
-            rawB64 = dataUriMatch[2];
-          }
-          buffer = Buffer.from(rawB64, 'base64');
-        } else {
-          logEntry('error', 'subir_midia chamado sem base64Content nem mediaUrl.');
-          return {
-            isError: true,
-            payload: { error: 'Informe base64Content ou uma mediaUrl HTTPS assinada.' },
-          };
-        }
+      if (!filename || !mimeType || !ALLOWED_MIMES.includes(mimeType)) {
+        const msg = `Formato não suportado (${String(args.mimeType || filename || 'vazio')}). Use JPG, PNG, WEBP, GIF, MP4, MOV ou WEBM.`;
+        logEntry('blocked', msg);
+        return { isError: true, payload: { error: msg } };
+      }
+      if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+        const msg = 'Informe totalBytes válido (maior que zero).';
+        logEntry('error', msg);
+        return { isError: true, payload: { error: msg } };
+      }
 
-        if (!ALLOWED_MIMES.includes(mimeType)) {
-          logEntry('blocked', `Formato não permitido no MCP: ${mimeType || 'desconhecido'}`);
+      const maxFileSizeMb = resolvePlanMaxFileSizeMb(plan, isLifetimeAdminUser(user));
+      const maxFileSizeBytes = maxFileSizeMb * 1024 * 1024;
+      if (totalBytes > maxFileSizeBytes) {
+        const msg = `Arquivo acima do limite do plano ${plan.name} (${maxFileSizeMb} MB). Tamanho informado: ${formatMb(totalBytes)}. Reduza o vídeo ou faça upgrade do plano.`;
+        logEntry('blocked', msg);
+        return {
+          isError: true,
+          payload: { error: msg, planName: plan.name, planLimitMb: maxFileSizeMb, receivedMb: Number((totalBytes / (1024 * 1024)).toFixed(2)) },
+        };
+      }
+
+      const durationErr = validateVideoDurationServer(durationSec);
+      if (durationErr) {
+        logEntry('blocked', durationErr);
+        return { isError: true, payload: { error: durationErr } };
+      }
+
+      const storageBefore = computeStorageSummary(user.id, plan);
+      if (storageBefore.usedBytes + totalBytes > storageBefore.limitBytes) {
+        const freeBytes = Math.max(0, storageBefore.limitBytes - storageBefore.usedBytes);
+        const msg = `Espaço insuficiente no plano ${plan.name}. Restam ${formatMb(freeBytes)} livres e o arquivo tem ${formatMb(totalBytes)}.`;
+        logEntry('blocked', msg);
+        return { isError: true, payload: { error: msg } };
+      }
+
+      const { meta, resumed } = createChunkedUploadSession({
+        userId: user.id,
+        filename,
+        mimeType,
+        totalBytes: Math.round(totalBytes),
+        lastModified: Number(args.lastModified || 0),
+        width: typeof args.width === 'number' ? args.width : undefined,
+        height: typeof args.height === 'number' ? args.height : undefined,
+        durationSec,
+      });
+
+      const summary = computeUploadedChunkSummary(meta);
+      logEntry('success', `${resumed ? 'Retomou' : 'Iniciou'} upload em partes MCP (${meta.filename}, ${formatMb(meta.totalBytes)}).`);
+      return {
+        isError: false,
+        payload: {
+          uploadId: meta.uploadId,
+          resumed,
+          status: meta.status,
+          completedMediaId: meta.completedMediaId || null,
+          chunkSizeBytes: meta.chunkSizeBytes || UPLOAD_CHUNK_SIZE_BYTES,
+          totalChunks: meta.totalChunks,
+          uploadedChunks: summary.uploadedChunks,
+          receivedBytes: summary.receivedBytes,
+          planLimitMb: maxFileSizeMb,
+        },
+      };
+    }
+
+    case 'enviar_parte_midia': {
+      const uploadId = String(args.uploadId || '').trim();
+      const chunkIndex = Number(args.chunkIndex);
+      const rawB64 = typeof args.base64Chunk === 'string' ? args.base64Chunk.trim() : '';
+
+      if (!isValidUploadId(uploadId)) {
+        return { isError: true, payload: { error: 'uploadId inválido.' } };
+      }
+      const meta = readUploadMeta(user.id, uploadId);
+      if (!meta) {
+        return { isError: true, payload: { error: 'Sessão de upload não encontrada ou expirada.' } };
+      }
+      if (meta.status === 'completed' && meta.completedMediaId) {
+        return {
+          isError: false,
+          payload: {
+            uploadId,
+            chunkIndex,
+            alreadyCompleted: true,
+            mediaId: meta.completedMediaId,
+          },
+        };
+      }
+      if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= meta.totalChunks) {
+        return {
+          isError: true,
+          payload: { error: `chunkIndex inválido (esperado 0 a ${meta.totalChunks - 1}).` },
+        };
+      }
+      if (!rawB64) {
+        return { isError: true, payload: { error: 'base64Chunk vazio.' } };
+      }
+
+      const cleanB64 = rawB64.replace(/^data:[^;]+;base64,/, '');
+      const expectedBytes =
+        chunkIndex === meta.totalChunks - 1
+          ? meta.totalBytes - chunkIndex * meta.chunkSizeBytes
+          : meta.chunkSizeBytes;
+
+      const chunkBuffer = Buffer.from(cleanB64, 'base64');
+      if (chunkBuffer.length !== expectedBytes) {
+        return {
+          isError: true,
+          payload: {
+            error: `Tamanho da parte ${chunkIndex} inválido: recebido ${chunkBuffer.length} bytes, esperado ${expectedBytes} bytes.`,
+          },
+        };
+      }
+
+      const chunkPath = getChunkFilePath(user.id, uploadId, chunkIndex);
+      const tmpPath = `${chunkPath}.tmp`;
+      await fs.promises.writeFile(tmpPath, chunkBuffer, { mode: 0o600 });
+      await fs.promises.rename(tmpPath, chunkPath);
+
+      meta.uploadedChunks[String(chunkIndex)] = chunkBuffer.length;
+      meta.updatedAt = new Date().toISOString();
+      writeUploadMeta(meta);
+
+      const summary = computeUploadedChunkSummary(meta);
+      const progressPct = Math.min(100, Math.round((summary.receivedBytes / meta.totalBytes) * 100));
+      return {
+        isError: false,
+        payload: {
+          uploadId,
+          chunkIndex,
+          writtenBytes: chunkBuffer.length,
+          uploadedChunksCount: summary.uploadedChunks.length,
+          totalChunks: meta.totalChunks,
+          receivedBytes: summary.receivedBytes,
+          totalBytes: meta.totalBytes,
+          progressPct,
+        },
+      };
+    }
+
+    case 'finalizar_upload_midia': {
+      const uploadId = String(args.uploadId || '').trim();
+      if (!isValidUploadId(uploadId)) {
+        return { isError: true, payload: { error: 'uploadId inválido.' } };
+      }
+      const meta = readUploadMeta(user.id, uploadId);
+      if (!meta) {
+        return { isError: true, payload: { error: 'Sessão de upload não encontrada ou expirada.' } };
+      }
+      if (meta.status === 'completed' && meta.completedMediaId) {
+        const existingMedia = db.media.find((m) => m.id === meta.completedMediaId && m.userId === user.id);
+        if (existingMedia) {
           return {
-            isError: true,
+            isError: false,
             payload: {
-              error: `Formato não suportado (${mimeType || 'vazio'}). Use JPG, PNG, WEBP, GIF, MP4, MOV ou WEBM.`,
+              mediaId: existingMedia.id,
+              filename: existingMedia.filename,
+              mediaType: existingMedia.mediaType,
+              originalSizeBytes: existingMedia.originalSizeBytes,
+              thumbUrl: `/api/media/${existingMedia.id}/thumb`,
+              encrypted: true,
+              alreadyCompleted: true,
             },
           };
         }
-        if (buffer.length === 0 || buffer.length > MAX_MEDIA_BYTES) {
-          logEntry('blocked', 'Arquivo vazio ou acima de 80 MB.');
-          return {
-            isError: true,
-            payload: { error: 'Arquivo vazio ou acima do limite máximo de 80 MB.' },
-          };
-        }
+      }
 
-        const storageBefore = computeStorageSummary(user.id, plan);
-        if (storageBefore.usedBytes + buffer.length > storageBefore.limitBytes) {
-          const freeBytes = Math.max(0, storageBefore.limitBytes - storageBefore.usedBytes);
-          const msg = `Espaço insuficiente no plano ${plan.name}. Restam ${freeBytes} bytes livres.`;
-          logEntry('blocked', msg);
-          return {
-            isError: true,
-            payload: { error: msg },
-          };
-        }
+      if (typeof args.thumbnailBase64 === 'string' && args.thumbnailBase64.trim()) {
+        const t = args.thumbnailBase64.trim();
+        meta.thumbDataUrl = t.startsWith('data:image/') ? t.slice(0, 200_000) : `data:image/jpeg;base64,${t}`.slice(0, 200_000);
+        writeUploadMeta(meta);
+      }
 
-        const mediaId = newId('med');
-        const mediaType: 'image' | 'video' = mimeType.startsWith('video/') ? 'video' : 'image';
-        const safeFilename = path.basename(filename || `${mediaType}_${mediaId}.bin`).slice(0, 120);
+      meta.status = 'completing';
+      meta.updatedAt = new Date().toISOString();
+      writeUploadMeta(meta);
 
-        const userMediaDir = getUserMediaDir(user.id);
-        const userThumbsDir = getUserThumbsDir(user.id);
-        const encRelative = path.join(user.id, `${mediaId}.enc`);
-        fs.mkdirSync(userMediaDir, { recursive: true });
-        fs.writeFileSync(safeResolveInside(MEDIA_DIR, encRelative), encryptBuffer(buffer));
-
-        let thumbExt = 'svg';
-        let thumbBuffer: Buffer;
-        if (typeof args.thumbnailBase64 === 'string' && args.thumbnailBase64.trim()) {
-          const cleanThumb = args.thumbnailBase64.replace(/^data:image\/[a-z+]+;base64,/, '');
-          const candidate = Buffer.from(cleanThumb, 'base64');
-          if (candidate.length > 0 && candidate.length <= 400 * 1024) {
-            thumbExt = 'jpg';
-            thumbBuffer = candidate;
-          } else {
-            thumbBuffer = Buffer.from(buildFallbackThumbSvg(safeFilename, mediaType), 'utf8');
-          }
-        } else if (ALLOWED_IMAGE_MIMES.includes(mimeType) && buffer.length <= 4 * 1024 * 1024) {
-          thumbExt = mimeType === 'image/png' ? 'png' : 'jpg';
-          thumbBuffer = buffer;
-        } else {
-          thumbBuffer = Buffer.from(buildFallbackThumbSvg(safeFilename, mediaType), 'utf8');
-        }
-
-        const thumbRelative = path.join(user.id, `${mediaId}.${thumbExt}`);
-        fs.mkdirSync(userThumbsDir, { recursive: true });
-        fs.writeFileSync(safeResolveInside(THUMBS_DIR, thumbRelative), thumbBuffer);
-
-        const maxOrder = db.media
-          .filter((m) => m.userId === user.id)
-          .reduce((max, m) => Math.max(max, m.orderIndex), -1);
-
-        const item: StoredMedia = {
-          id: mediaId,
-          userId: user.id,
-          filename: safeFilename,
-          mimeType,
-          mediaType,
-          originalSizeBytes: buffer.length,
-          thumbSizeBytes: thumbBuffer.length,
-          source: 'upload',
-          deleteFromDriveOnPublish: false,
-          encryptedFilePath: encRelative,
-          thumbPath: thumbRelative,
-          orderIndex: maxOrder + 1,
-          createdAt: new Date().toISOString(),
-        };
+      try {
+        const { item } = await finalizeChunkedUploadToMedia({ meta, buildFallbackThumbSvg });
         db.media.push(item);
-        addAuditLog('mcp_media_upload', `Mídia ${safeFilename} enviada via MCP (${assistantName}).`, user.id);
+        meta.status = 'completed';
+        meta.completedMediaId = item.id;
+        meta.updatedAt = new Date().toISOString();
+        writeUploadMeta(meta);
+        deleteUploadSessionDir(user.id, uploadId);
+
+        addAuditLog('mcp_media_chunked_upload', `Mídia ${item.filename} (${formatMb(item.originalSizeBytes)}) enviada em partes via MCP (${assistantName}).`, user.id);
         const storageAfter = computeStorageSummary(user.id, plan);
-        logEntry('success', `Mídia ${safeFilename} armazenada e criptografada via MCP.`, {
-          mediaSummary: `${safeFilename} (${mediaId})`,
+        logEntry('success', `Finalizou upload em partes MCP: ${item.filename} (${formatMb(item.originalSizeBytes)}).`, {
+          mediaSummary: `${item.filename} (${item.id})`,
         });
 
         return {
@@ -815,9 +1085,257 @@ export async function executeMcpTool(params: {
           },
         };
       } catch (err) {
+        meta.status = 'uploading';
+        meta.updatedAt = new Date().toISOString();
+        writeUploadMeta(meta);
+        const msg = err instanceof Error ? err.message : 'Falha ao finalizar upload em partes.';
+        logEntry('error', msg);
+        return { isError: true, payload: { error: msg } };
+      }
+    }
+
+    case 'subir_midia': {
+      const maxFileSizeMb = resolvePlanMaxFileSizeMb(plan, isLifetimeAdminUser(user));
+      const maxFileSizeBytes = maxFileSizeMb * 1024 * 1024;
+      const tmpDownloadPath = safeResolveInside(
+        getUserUploadTmpDir(user.id),
+        `mcp_dl_${newId('tmp')}.bin`,
+      );
+      try {
+        let mimeType = String(args.mimeType || '').trim().toLowerCase();
+        let filename = String(args.filename || '').trim();
+        let originalSizeBytes = 0;
+        let encRelative = '';
+        let inlineImageBuf: Buffer | null = null;
+
+        if (typeof args.mediaUrl === 'string' && args.mediaUrl.trim()) {
+          const remote = await downloadSafeRemoteMediaToDisk({
+            mediaUrl: args.mediaUrl.trim(),
+            destFilePath: tmpDownloadPath,
+            maxBytes: maxFileSizeBytes,
+            planName: plan.name,
+            maxFileSizeMb,
+            providedMime: mimeType || undefined,
+            providedFilename: filename || undefined,
+          });
+          mimeType = remote.mimeType;
+          filename = filename || remote.filename;
+          originalSizeBytes = remote.sizeBytes;
+
+          const storageBefore = computeStorageSummary(user.id, plan);
+          if (storageBefore.usedBytes + originalSizeBytes > storageBefore.limitBytes) {
+            const freeBytes = Math.max(0, storageBefore.limitBytes - storageBefore.usedBytes);
+            const msg = `Espaço insuficiente no plano ${plan.name}. Restam ${formatMb(freeBytes)} livres e o arquivo tem ${formatMb(originalSizeBytes)}.`;
+            logEntry('blocked', msg);
+            return { isError: true, payload: { error: msg } };
+          }
+
+          const mediaId = newId('med');
+          const mediaType: 'image' | 'video' = mimeType.startsWith('video/') ? 'video' : 'image';
+          const safeFilename = path.basename(filename || `${mediaType}_${mediaId}.bin`).slice(0, 120);
+          const userMediaDir = getUserMediaDir(user.id);
+          const userThumbsDir = getUserThumbsDir(user.id);
+          encRelative = path.join(user.id, `${mediaId}.enc`);
+          fs.mkdirSync(userMediaDir, { recursive: true });
+          const encAbsolute = safeResolveInside(MEDIA_DIR, encRelative);
+          await encryptFilesSequentiallyToFile([tmpDownloadPath], encAbsolute);
+          await fs.promises.unlink(tmpDownloadPath).catch(() => undefined);
+
+          let thumbExt = 'svg';
+          let thumbBuffer: Buffer;
+          if (typeof args.thumbnailBase64 === 'string' && args.thumbnailBase64.trim()) {
+            const cleanThumb = args.thumbnailBase64.replace(/^data:image\/[a-z+]+;base64,/, '');
+            const candidate = Buffer.from(cleanThumb, 'base64');
+            if (candidate.length > 0 && candidate.length <= 400 * 1024) {
+              thumbExt = 'jpg';
+              thumbBuffer = candidate;
+            } else {
+              thumbBuffer = Buffer.from(buildFallbackThumbSvg(safeFilename, mediaType), 'utf8');
+            }
+          } else {
+            thumbBuffer = Buffer.from(buildFallbackThumbSvg(safeFilename, mediaType), 'utf8');
+          }
+
+          const thumbRelative = path.join(user.id, `${mediaId}.${thumbExt}`);
+          fs.mkdirSync(userThumbsDir, { recursive: true });
+          fs.writeFileSync(safeResolveInside(THUMBS_DIR, thumbRelative), thumbBuffer);
+
+          const maxOrder = db.media
+            .filter((m) => m.userId === user.id)
+            .reduce((max, m) => Math.max(max, m.orderIndex), -1);
+
+          const item: StoredMedia = {
+            id: mediaId,
+            userId: user.id,
+            filename: safeFilename,
+            mimeType,
+            mediaType,
+            originalSizeBytes,
+            thumbSizeBytes: thumbBuffer.length,
+            source: 'upload',
+            deleteFromDriveOnPublish: false,
+            encryptedFilePath: encRelative,
+            hasOriginalFile: true,
+            thumbPath: thumbRelative,
+            orderIndex: maxOrder + 1,
+            createdAt: new Date().toISOString(),
+          };
+          db.media.push(item);
+          addAuditLog('mcp_media_upload', `Mídia ${safeFilename} (${formatMb(originalSizeBytes)}) enviada via URL segura no MCP (${assistantName}).`, user.id);
+          const storageAfter = computeStorageSummary(user.id, plan);
+          logEntry('success', `Mídia ${safeFilename} (${formatMb(originalSizeBytes)}) armazenada em streaming e criptografada via MCP.`, {
+            mediaSummary: `${safeFilename} (${mediaId})`,
+          });
+
+          return {
+            isError: false,
+            payload: {
+              mediaId: item.id,
+              filename: item.filename,
+              mediaType: item.mediaType,
+              originalSizeBytes: item.originalSizeBytes,
+              thumbUrl: `/api/media/${item.id}/thumb`,
+              storageRemainingBytes: Math.max(0, storageAfter.limitBytes - storageAfter.usedBytes),
+              planLimitMb: maxFileSizeMb,
+              encrypted: true,
+              deliveryMode: 'streaming_url',
+            },
+          };
+        }
+
+        if (typeof args.base64Content === 'string' && args.base64Content.trim()) {
+          let rawB64 = args.base64Content.trim();
+          const dataUriMatch = rawB64.match(/^data:([^;]+);base64,(.*)$/s);
+          if (dataUriMatch) {
+            mimeType = mimeType || dataUriMatch[1].toLowerCase();
+            rawB64 = dataUriMatch[2];
+          }
+          const estimatedBytes = Math.floor((rawB64.length * 3) / 4);
+          if (estimatedBytes > maxFileSizeBytes) {
+            const msg = `Arquivo acima do limite do plano ${plan.name} (${maxFileSizeMb} MB). Tamanho estimado recebido: ${formatMb(estimatedBytes)}.`;
+            logEntry('blocked', msg);
+            return { isError: true, payload: { error: msg, planLimitMb: maxFileSizeMb } };
+          }
+          const buffer = Buffer.from(rawB64, 'base64');
+          originalSizeBytes = buffer.length;
+          mimeType = resolveSafeMimeType(filename, mimeType) || mimeType;
+          if (!ALLOWED_MIMES.includes(mimeType)) {
+            logEntry('blocked', `Formato não permitido no MCP: ${mimeType || 'desconhecido'}`);
+            return {
+              isError: true,
+              payload: {
+                error: `Formato não suportado (${mimeType || 'vazio'}). Use JPG, PNG, WEBP, GIF, MP4, MOV ou WEBM.`,
+              },
+            };
+          }
+          if (buffer.length === 0 || buffer.length > maxFileSizeBytes) {
+            const msg =
+              buffer.length === 0
+                ? 'Arquivo vazio.'
+                : `Arquivo acima do limite do plano ${plan.name} (${maxFileSizeMb} MB). Recebido: ${formatMb(buffer.length)}. Para vídeos grandes, use mediaUrl HTTPS ou iniciar_upload_midia + enviar_parte_midia.`;
+            logEntry('blocked', msg);
+            return { isError: true, payload: { error: msg, planLimitMb: maxFileSizeMb } };
+          }
+
+          const storageBefore = computeStorageSummary(user.id, plan);
+          if (storageBefore.usedBytes + buffer.length > storageBefore.limitBytes) {
+            const freeBytes = Math.max(0, storageBefore.limitBytes - storageBefore.usedBytes);
+            const msg = `Espaço insuficiente no plano ${plan.name}. Restam ${formatMb(freeBytes)} livres e o arquivo tem ${formatMb(buffer.length)}.`;
+            logEntry('blocked', msg);
+            return { isError: true, payload: { error: msg } };
+          }
+
+          if (ALLOWED_IMAGE_MIMES.includes(mimeType) && buffer.length <= 4 * 1024 * 1024) {
+            inlineImageBuf = buffer;
+          }
+
+          const mediaId = newId('med');
+          const mediaType: 'image' | 'video' = mimeType.startsWith('video/') ? 'video' : 'image';
+          const safeFilename = path.basename(filename || `${mediaType}_${mediaId}.bin`).slice(0, 120);
+
+          const userMediaDir = getUserMediaDir(user.id);
+          const userThumbsDir = getUserThumbsDir(user.id);
+          encRelative = path.join(user.id, `${mediaId}.enc`);
+          fs.mkdirSync(userMediaDir, { recursive: true });
+          fs.writeFileSync(safeResolveInside(MEDIA_DIR, encRelative), encryptBuffer(buffer));
+
+          let thumbExt = 'svg';
+          let thumbBuffer: Buffer;
+          if (typeof args.thumbnailBase64 === 'string' && args.thumbnailBase64.trim()) {
+            const cleanThumb = args.thumbnailBase64.replace(/^data:image\/[a-z+]+;base64,/, '');
+            const candidate = Buffer.from(cleanThumb, 'base64');
+            if (candidate.length > 0 && candidate.length <= 400 * 1024) {
+              thumbExt = 'jpg';
+              thumbBuffer = candidate;
+            } else {
+              thumbBuffer = Buffer.from(buildFallbackThumbSvg(safeFilename, mediaType), 'utf8');
+            }
+          } else if (inlineImageBuf) {
+            thumbExt = mimeType === 'image/png' ? 'png' : 'jpg';
+            thumbBuffer = inlineImageBuf;
+          } else {
+            thumbBuffer = Buffer.from(buildFallbackThumbSvg(safeFilename, mediaType), 'utf8');
+          }
+
+          const thumbRelative = path.join(user.id, `${mediaId}.${thumbExt}`);
+          fs.mkdirSync(userThumbsDir, { recursive: true });
+          fs.writeFileSync(safeResolveInside(THUMBS_DIR, thumbRelative), thumbBuffer);
+
+          const maxOrder = db.media
+            .filter((m) => m.userId === user.id)
+            .reduce((max, m) => Math.max(max, m.orderIndex), -1);
+
+          const item: StoredMedia = {
+            id: mediaId,
+            userId: user.id,
+            filename: safeFilename,
+            mimeType,
+            mediaType,
+            originalSizeBytes,
+            thumbSizeBytes: thumbBuffer.length,
+            source: 'upload',
+            deleteFromDriveOnPublish: false,
+            encryptedFilePath: encRelative,
+            hasOriginalFile: true,
+            thumbPath: thumbRelative,
+            orderIndex: maxOrder + 1,
+            createdAt: new Date().toISOString(),
+          };
+          db.media.push(item);
+          addAuditLog('mcp_media_upload', `Mídia ${safeFilename} enviada via MCP (${assistantName}).`, user.id);
+          const storageAfter = computeStorageSummary(user.id, plan);
+          logEntry('success', `Mídia ${safeFilename} armazenada e criptografada via MCP.`, {
+            mediaSummary: `${safeFilename} (${mediaId})`,
+          });
+
+          return {
+            isError: false,
+            payload: {
+              mediaId: item.id,
+              filename: item.filename,
+              mediaType: item.mediaType,
+              originalSizeBytes: item.originalSizeBytes,
+              thumbUrl: `/api/media/${item.id}/thumb`,
+              storageRemainingBytes: Math.max(0, storageAfter.limitBytes - storageAfter.usedBytes),
+              planLimitMb: maxFileSizeMb,
+              encrypted: true,
+            },
+          };
+        }
+
+        logEntry('error', 'subir_midia chamado sem base64Content nem mediaUrl.');
+        return {
+          isError: true,
+          payload: {
+            error: `Informe mediaUrl HTTPS assinada (recomendado até ${maxFileSizeMb} MB), base64Content (até ~15 MB), ou use iniciar_upload_midia + enviar_parte_midia + finalizar_upload_midia.`,
+          },
+        };
+      } catch (err) {
         const msg = err instanceof Error ? err.message : 'Falha ao processar mídia via MCP.';
         logEntry('error', msg);
         return { isError: true, payload: { error: msg } };
+      } finally {
+        await fs.promises.unlink(tmpDownloadPath).catch(() => undefined);
       }
     }
 
@@ -1454,6 +1972,119 @@ export async function executeMcpTool(params: {
           originalDeletedConfirmed: true,
         },
       };
+    }
+
+    case 'listar_anuncios': {
+      const client = typeof args.client === 'string' && args.client.trim() ? args.client.trim() : undefined;
+      const ov = buildAdsOverview(user, { client });
+      logEntry('success', `Consultou contas e campanhas de anúncios (${ov.campaigns.length} campanha(s), modo ${ov.mode}).`);
+      return {
+        isError: false,
+        payload: {
+          mode: ov.mode,
+          activeClient: ov.activeClient,
+          clients: ov.clients,
+          lastSyncedAt: ov.lastSyncedAt,
+          approvals: ov.approvals,
+          accounts: ov.accounts.map((a) => ({
+            id: a.id,
+            clientLabel: a.clientLabel,
+            network: a.network,
+            name: a.name,
+            status: a.status,
+            mode: a.mode,
+            selected: a.selected,
+            balanceCents: a.balanceCents ?? null,
+            billingUrl: a.billingUrl,
+          })),
+          campaigns: ov.campaigns.map((c) => ({
+            id: c.id,
+            name: c.name,
+            network: c.network,
+            clientLabel: c.clientLabel,
+            status: c.status,
+            dailyBudgetCents: c.dailyBudgetCents,
+            last7d: c.last7d,
+            last30d: c.last30d,
+          })),
+        },
+      };
+    }
+
+    case 'resumo_anuncios': {
+      const client = typeof args.client === 'string' && args.client.trim() ? args.client.trim() : undefined;
+      const ov = buildAdsOverview(user, { client });
+      logEntry('success', `Consultou resumo de anúncios (${ov.activeClient}, modo ${ov.mode}).`);
+      return {
+        isError: false,
+        payload: {
+          mode: ov.mode,
+          activeClient: ov.activeClient,
+          lastSyncedAt: ov.lastSyncedAt,
+          kpis: ov.kpis,
+          byNetwork: ov.byNetwork,
+          bestCampaign: ov.bestCampaign,
+          alerts: ov.alerts,
+          approvals: ov.approvals,
+        },
+      };
+    }
+
+    case 'pausar_ativar_campanha': {
+      if (!key.allowAdsActions) {
+        const msg =
+          'Ações de gasto em Anúncios estão desabilitadas nesta chave MCP. Ative "Permitir ações de anúncios" em Configurações → MCP se desejar autorizar.';
+        logEntry('blocked', msg);
+        return { isError: true, payload: { error: msg, requiresKeyPermission: true } };
+      }
+      if (args.confirmadoPeloDono !== true) {
+        const msg =
+          'Pausar ou ativar campanha via MCP exige confirmação explícita do dono (confirmadoPeloDono: true).';
+        logEntry('blocked', msg);
+        return { isError: true, payload: { error: msg, requiresConfirmation: true } };
+      }
+      const targetStatus = args.status === 'PAUSED' ? 'PAUSED' : 'ACTIVE';
+      const outcome = changeCampaignStatusWithConfirmation({
+        user,
+        campaignId: String(args.campaignId || ''),
+        targetStatus,
+        confirmed: true,
+        source: 'mcp',
+      });
+      if (!outcome.ok) {
+        logEntry('error', outcome.error || 'Falha ao atualizar status da campanha.');
+        return { isError: true, payload: { error: outcome.error } };
+      }
+      logEntry('success', `Alterou campanha ${outcome.campaign?.name} para ${targetStatus} via MCP.`);
+      return { isError: false, payload: { campaign: outcome.campaign } };
+    }
+
+    case 'ajustar_orcamento_campanha': {
+      if (!key.allowAdsActions) {
+        const msg =
+          'Ações de orçamento em Anúncios estão desabilitadas nesta chave MCP. Ative "Permitir ações de anúncios" em Configurações → MCP se desejar autorizar.';
+        logEntry('blocked', msg);
+        return { isError: true, payload: { error: msg, requiresKeyPermission: true } };
+      }
+      if (args.confirmadoPeloDono !== true) {
+        const msg =
+          'Ajustar orçamento via MCP exige confirmação explícita do dono (confirmadoPeloDono: true).';
+        logEntry('blocked', msg);
+        return { isError: true, payload: { error: msg, requiresConfirmation: true } };
+      }
+      const outcome = adjustCampaignBudgetWithConfirmation({
+        user,
+        campaignId: String(args.campaignId || ''),
+        dailyBudgetCents: Number(args.dailyBudgetCents || 0),
+        confirmed: true,
+        source: 'mcp',
+      });
+      if (!outcome.ok) {
+        logEntry('error', outcome.error || 'Falha ao ajustar orçamento.');
+        return { isError: true, payload: { error: outcome.error } };
+      }
+      logEntry('success', `Ajustou orçamento da campanha ${outcome.campaign?.name} via MCP.`);
+      return { isError: false, payload: { campaign: outcome.campaign } };
     }
 
     default:

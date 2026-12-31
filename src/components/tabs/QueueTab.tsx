@@ -504,9 +504,19 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
                                   </p>
                                 )}
                                 {r.status === 'failed' && r.error && (
-                                  <p className="mt-1.5 text-xs text-red-700">
-                                    {r.errorCode ? `[${r.errorCode}] ` : ''}
-                                    {r.error}
+                                  <div className="mt-1.5 space-y-0.5 text-xs">
+                                    <p className="text-red-700">
+                                      {r.errorCode ? `[${r.errorCode}] ` : ''}
+                                      {r.error}
+                                    </p>
+                                    {r.errorHint && (
+                                      <p className="text-[11px] text-[#584E6E]">{r.errorHint}</p>
+                                    )}
+                                  </div>
+                                )}
+                                {r.transcodeNotice && (
+                                  <p className="mt-1 text-[11px] text-[#5B21B6]">
+                                    {r.transcodeNotice}
                                   </p>
                                 )}
                                 {r.status === 'published' && r.externalPostId && (

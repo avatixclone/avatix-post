@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Bot, Check, CreditCard, Download, QrCode, Trash2 } from 'lucide-react';
+import { Bot, Check, CreditCard, Download, Megaphone, QrCode, Trash2 } from 'lucide-react';
 import type { DashboardSnapshot, PublicPayment } from '../../types';
 import { apiRequest, formatCurrencyBRL, formatDateTimePtBr, getBearerToken } from '../../lib/api';
 
@@ -38,6 +38,24 @@ export const PlanTab: React.FC<PlanTabProps> = ({
       onUpdate(res.dashboard);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao gerar cobrança Asaas.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSubscribeAdsAddon = async () => {
+    setError('');
+    setNotice('');
+    setBusy(true);
+    try {
+      const res = await apiRequest<{ payment: PublicPayment; dashboard: DashboardSnapshot }>(
+        '/api/ads/subscribe',
+        { method: 'POST', body: JSON.stringify({ method }) },
+      );
+      setActivePayment(res.payment);
+      onUpdate(res.dashboard);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao gerar cobrança do Pacote Anúncios.');
     } finally {
       setBusy(false);
     }
@@ -268,6 +286,63 @@ export const PlanTab: React.FC<PlanTabProps> = ({
               );
             })}
         </div>
+
+        {/* Pacote Anúncios (Add-on Asaas dinâmico) */}
+        {dashboard.adsAddonConfig && dashboard.adsAddonConfig.enabled && (
+          <article className="rounded-2xl border-2 border-[#D8CEF0] bg-white p-6">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="max-w-xl">
+                <p className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-[#5B21B6]">
+                  <Megaphone className="h-4 w-4" /> Pacote opcional · Asaas
+                </p>
+                <h4 className="mt-1 text-xl font-extrabold text-[#140B24]">
+                  {dashboard.adsAddonConfig.name}
+                </h4>
+                <p className="mt-1 text-sm text-[#584E6E]">{dashboard.adsAddonConfig.subtitle}</p>
+                <ul className="mt-3 space-y-1.5 text-xs text-[#1B1429]">
+                  <li className="flex items-center gap-2">
+                    <Check className="h-3.5 w-3.5 text-[#5B21B6]" />
+                    <span>
+                      Até <strong>{dashboard.adsAddonConfig.includedAdAccounts} contas de anúncio</strong>{' '}
+                      inclusas (extra: {formatCurrencyBRL(dashboard.adsAddonConfig.extraAdAccountCents)}/mês)
+                    </span>
+                  </li>
+                  <li className="flex items-center gap-2">
+                    <Check className="h-3.5 w-3.5 text-[#5B21B6]" />
+                    <span>Google Ads, Meta Ads e YouTube Ads isolados por cliente</span>
+                  </li>
+                  <li className="flex items-center gap-2">
+                    <Check className="h-3.5 w-3.5 text-[#5B21B6]" />
+                    <span>Zero comissão sobre verba; recargas diretas na plataforma oficial</span>
+                  </li>
+                </ul>
+              </div>
+              <div className="text-right">
+                <p className="font-mono text-2xl font-extrabold text-[#140B24] tabular-nums">
+                  {dashboard.adsAddonConfig.billingActive
+                    ? `${formatCurrencyBRL(dashboard.adsAddonConfig.priceMonthlyCents)}/mês`
+                    : 'Em ativação'}
+                </p>
+                {dashboard.adsAccess?.hasFullAccess ? (
+                  <p className="mt-2 inline-flex items-center gap-1 rounded-lg bg-[#F0FDF4] px-3 py-1.5 text-xs font-bold text-[#15803D]">
+                    {dashboard.adsAccess.isAdminGranted ? 'Liberado (Admin)' : 'Pacote ativo'}
+                  </p>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busy || !dashboard.adsAddonConfig.billingActive}
+                    onClick={() => void handleSubscribeAdsAddon()}
+                    className="mt-3 min-h-[44px] rounded-xl bg-[#5B21B6] px-5 text-xs font-bold text-white hover:bg-[#4C1D95] disabled:opacity-60"
+                  >
+                    {dashboard.adsAddonConfig.billingActive
+                      ? `Assinar Anúncios (${method === 'PIX' ? 'Pix' : 'Cartão'})`
+                      : 'Aguardando preço final no Admin'}
+                  </button>
+                )}
+              </div>
+            </div>
+          </article>
+        )}
 
         {/* Active Sandbox Checkout Drawer */}
         {activePayment && (

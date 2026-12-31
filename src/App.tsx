@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
-import { doc, getDoc } from 'firebase/firestore';
-import { auth, db } from './firebase';
-import { OperationType, handleFirestoreError } from './lib/firestoreErrors';
+import { auth } from './firebase';
 import type { DashboardSnapshot, Plan } from './types';
 import { apiRequest, getAuthToken, setAuthToken, setFirebaseTokenProvider } from './lib/api';
 import { AuthModal } from './components/AuthModal';
@@ -85,18 +83,6 @@ export default function App() {
             if (!active) return;
             setDashboard(snap);
             setPlans(snap.plans);
-
-            try {
-              await getDoc(doc(db, 'users', fbUser.uid));
-            } catch (fsErr: unknown) {
-              const code =
-                typeof fsErr === 'object' && fsErr !== null && 'code' in fsErr
-                  ? String((fsErr as { code?: unknown }).code || '')
-                  : '';
-              if (code === 'permission-denied') {
-                handleFirestoreError(fsErr, OperationType.GET, `users/${fbUser.uid}`);
-              }
-            }
           } catch {
             // ignore transient dashboard load failure until retry
           } finally {

@@ -32,6 +32,7 @@ export const McpTab: React.FC<McpTabProps> = ({
   const [scopePublishNow, setScopePublishNow] = useState(false);
   const [requireConfirmPublish, setRequireConfirmPublish] = useState(true);
   const [requireConfirmBatchDelete, setRequireConfirmBatchDelete] = useState(true);
+  const [allowAdsActions, setAllowAdsActions] = useState(false);
 
   const [newSecret, setNewSecret] = useState<string | null>(null);
   const [testSecretInput, setTestSecretInput] = useState('');
@@ -92,6 +93,7 @@ export const McpTab: React.FC<McpTabProps> = ({
           scopes,
           requireConfirmPublish,
           requireConfirmBatchDelete,
+          allowAdsActions,
         }),
       });
       setNewSecret(res.secretKey);
@@ -540,6 +542,17 @@ export const McpTab: React.FC<McpTabProps> = ({
                 />
                 <span>Exigir confirmação explícita antes de cancelar posts em lote</span>
               </label>
+              <label className="flex items-start gap-2.5 text-xs text-[#584E6E]">
+                <input
+                  type="checkbox"
+                  checked={allowAdsActions}
+                  onChange={(e) => setAllowAdsActions(e.target.checked)}
+                  className="mt-0.5 accent-[#5B21B6]"
+                />
+                <span>
+                  <strong className="text-[#140B24]">Permitir ações de anúncios via MCP</strong> (desligado por padrão — mesmo ligado, exige confirmação explícita do dono)
+                </span>
+              </label>
             </fieldset>
 
             <button
@@ -623,6 +636,35 @@ export const McpTab: React.FC<McpTabProps> = ({
                         className="accent-[#5B21B6]"
                       />
                       Publicação imediata
+                    </label>
+                    <label className="inline-flex items-center gap-1 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(k.allowAdsActions)}
+                        disabled={busy}
+                        onChange={async () => {
+                          setError('');
+                          setBusy(true);
+                          try {
+                            const res = await apiRequest<{ dashboard: DashboardSnapshot }>(`/api/mcp/keys/${k.id}`, {
+                              method: 'PATCH',
+                              body: JSON.stringify({ allowAdsActions: !k.allowAdsActions }),
+                            });
+                            onUpdate(res.dashboard);
+                            setNotice(
+                              !k.allowAdsActions
+                                ? 'Ações de anúncios liberadas nesta chave (ainda exigem confirmadoPeloDono: true).'
+                                : 'Ações de anúncios desativadas nesta chave (somente leitura).',
+                            );
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : 'Erro ao atualizar permissão.');
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                        className="accent-[#5B21B6]"
+                      />
+                      Ações de anúncios
                     </label>
                   </div>
                 </div>

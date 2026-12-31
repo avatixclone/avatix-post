@@ -277,9 +277,19 @@ export function hasPersistentKeys(): { session: boolean; encryption: boolean } {
   };
 }
 
-export function signMediaDownloadToken(mediaId: string, userId: string, ttlSec = 600): { exp: number; sig: string } {
+export type MediaDeliveryVariant = 'original' | 'cover' | 'threads_720p';
+
+export function signMediaDownloadToken(
+  mediaId: string,
+  userId: string,
+  ttlSec = 1800,
+  variant: MediaDeliveryVariant = 'original',
+): { exp: number; sig: string } {
   const exp = Math.floor(Date.now() / 1000) + ttlSec;
-  const payload = `media:${mediaId}:${userId}:${exp}`;
+  const payload =
+    variant === 'original'
+      ? `media:${mediaId}:${userId}:${exp}`
+      : `media:${mediaId}:${userId}:${variant}:${exp}`;
   const sig = crypto.createHmac('sha256', SESSION_KEY).update(payload).digest('base64url');
   return { exp, sig };
 }
@@ -289,13 +299,16 @@ export function verifyMediaDownloadToken(
   userId: string,
   expStr: string,
   sig: string,
+  variant: MediaDeliveryVariant = 'original',
 ): boolean {
   const exp = Number(expStr);
   if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
   if (!sig) return false;
-  const expected = crypto
-    .createHmac('sha256', SESSION_KEY)
-    .update(`media:${mediaId}:${userId}:${exp}`)
-    .digest('base64url');
+  const payload =
+    variant === 'original'
+      ? `media:${mediaId}:${userId}:${exp}`
+      : `media:${mediaId}:${userId}:${variant}:${exp}`;
+  const expected = crypto.createHmac('sha256', SESSION_KEY).update(payload).digest('base64url');
   return timingSafeEqualString(sig, expected);
 }
+

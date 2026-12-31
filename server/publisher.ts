@@ -8,6 +8,12 @@ import {
 } from '../src/types.ts';
 import { decryptBuffer, decryptString, encryptString } from './crypto.ts';
 import { loadEncryptedMediaFromCloud } from './firestoreSync.ts';
+import {
+  deletePreparedDeliveryAsset,
+  logMetaDeliveryEvent,
+  prepareMetaDeliveryAsset,
+  type PreparedMetaDeliveryAsset,
+} from './mediaDelivery.ts';
 import { refreshProviderToken } from './oauth.ts';
 import { cacheTemporarySignedMedia, publishToOfficialNetwork, sanitizeSecretText } from './socialApi.ts';
 import {
@@ -193,9 +199,47 @@ export async function publishPostById(
   post.status = 'publishing';
   post.updatedAt = new Date().toISOString();
 
-  const mediaBuffer = await loadDecryptedMediaBuffer(media, options?.firebaseIdToken);
-  if (mediaBuffer && mediaBuffer.length <= 15 * 1024 * 1024) {
-    cacheTemporarySignedMedia(media.id, mediaBuffer, media.mimeType || 'image/jpeg');
+  // Only allocate full plaintext media Buffer in RAM when at least one pending OAuth account needs raw binary upload.
+  const needsBinaryBuffer = accountsNeedingRun.some(
+    (acc) =>
+      acc.mode === 'oauth' &&
+      (acc.provider === 'facebook' ||
+        acc.provider === 'youtube' ||
+        acc.provider === 'linkedin' ||
+        acc.provider === 'tiktok'),
+  );
+  const needsMetaSignedDelivery = accountsNeedingRun.some(
+    (acc) =>
+      acc.mode === 'oauth' && (acc.provider === 'instagram' || acc.provider === 'threads'),
+  );
+
+  let mediaBuffer: Buffer | null = null;
+  if (needsBinaryBuffer) {
+    mediaBuffer = await loadDecryptedMediaBuffer(media, options?.firebaseIdToken);
+    if (mediaBuffer && mediaBuffer.length <= 15 * 1024 * 1024) {
+      cacheTemporarySignedMedia(media.id, mediaBuffer, media.mimeType || 'image/jpeg');
+    }
+  }
+
+  let preparedMetaAsset: PreparedMetaDeliveryAsset | null = null;
+  let metaPrepError: string | undefined;
+  if (needsMetaSignedDelivery && !post.simulateError) {
+    try {
+      preparedMetaAsset = await prepareMetaDeliveryAsset(media, {
+        firebaseIdToken: options?.firebaseIdToken,
+        mediaBufferFallback: mediaBuffer,
+        postId: post.id,
+        provider: 'meta',
+      });
+    } catch (prepErr) {
+      metaPrepError = prepErr instanceof Error ? prepErr.message : String(prepErr);
+      logMetaDeliveryEvent({
+        stage: 'prepare_failed',
+        mediaId: media.id,
+        postId: post.id,
+        error: metaPrepError,
+      });
+    }
   }
 
   const nextResults: PostResult[] = [];
@@ -296,6 +340,22 @@ export async function publishPostById(
       ).trim();
 
       if (account.mode === 'oauth') {
+        if (
+          (account.provider === 'instagram' || account.provider === 'threads') &&
+          metaPrepError &&
+          !preparedMetaAsset
+        ) {
+          nextResults.push({
+            ...baseResult,
+            status: 'failed',
+            errorCode: 'MEDIA_DELIVERY_PREP_FAILED',
+            error: `Falha ao preparar o vídeo para entrega à Meta: ${metaPrepError}`,
+            errorHint:
+              'O arquivo original permanece seguro. Verifique se o vídeo não está corrompido e clique em "Tentar de novo".',
+          });
+          continue;
+        }
+
         const outcome = await publishToOfficialNetwork({
           account,
           post,
@@ -303,6 +363,27 @@ export async function publishPostById(
           mediaBuffer,
           caption: captionForNetwork,
           baseUrl: resolveRuntimeBaseUrl(options?.baseUrl),
+          deliveryAsset:
+            account.provider === 'instagram' || account.provider === 'threads'
+              ? preparedMetaAsset
+              : undefined,
+          onForceTranscode:
+            account.provider === 'instagram' || account.provider === 'threads'
+              ? async (profile = 'default') => {
+                  const tc = await prepareMetaDeliveryAsset(media, {
+                    firebaseIdToken: options?.firebaseIdToken,
+                    forceTranscode: true,
+                    profile,
+                    mediaBufferFallback: mediaBuffer,
+                    postId: post.id,
+                    provider: account.provider,
+                  });
+                  if (profile !== 'threads_720p') {
+                    preparedMetaAsset = tc;
+                  }
+                  return tc;
+                }
+              : undefined,
         });
 
         if (outcome.ok) {
@@ -317,6 +398,7 @@ export async function publishPostById(
             status: 'published',
             externalPostId: outcome.externalPostId,
             publicUrl: outcome.publicUrl,
+            ...(outcome.transcodeNotice ? { transcodeNotice: outcome.transcodeNotice } : {}),
           });
         } else {
           nextResults.push({
@@ -324,6 +406,8 @@ export async function publishPostById(
             status: 'failed',
             errorCode: outcome.errorCode || 'API_ERROR',
             error: outcome.error || `Falha na API oficial da ${meta.shortName}.`,
+            ...(outcome.errorHint ? { errorHint: outcome.errorHint } : {}),
+            ...(outcome.transcodeNotice ? { transcodeNotice: outcome.transcodeNotice } : {}),
           });
         }
         continue;
@@ -372,7 +456,7 @@ export async function publishPostById(
     post.lastError = undefined;
     post.nextRetryAt = undefined;
 
-    // Delete original encrypted file ONLY when ALL selected networks succeeded!
+    // Delete original encrypted file & temp delivery cache ONLY when ALL selected networks succeeded!
     if (media.encryptedFilePath) {
       try {
         const resolved = safeResolveInside(MEDIA_DIR, media.encryptedFilePath);
@@ -384,6 +468,7 @@ export async function publishPostById(
       }
       media.encryptedFilePath = undefined;
     }
+    deletePreparedDeliveryAsset(media.id);
     media.hasOriginalFile = false;
     media.originalDeletedAt = new Date().toISOString();
 

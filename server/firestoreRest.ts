@@ -1,4 +1,5 @@
 import { getFirebaseConfig } from './firebaseAuth.ts';
+import type { FirestoreFlowMetric, FirestoreUsageSnapshot } from '../src/types.ts';
 
 type FsValue =
   | { stringValue: string }
@@ -102,12 +103,208 @@ function getEndpoints() {
   return { cfg, docPrefix, baseUrl, commitUrl, storageBucket };
 }
 
-export async function fsGetDoc<T>(idToken: string, docPath: string): Promise<T | null> {
+export class FirestoreQuotaError extends Error {
+  status = 429;
+  code = 'FIRESTORE_QUOTA_EXCEEDED';
+  constructor(message?: string) {
+    super(
+      message ||
+        'Cota ou limite temporário do Firestore atingido. Exibindo dados em cache local; tente novamente em instantes.',
+    );
+    this.name = 'FirestoreQuotaError';
+  }
+}
+
+const USD_PER_100K_READS = 0.06;
+const USD_PER_100K_WRITES = 0.18;
+const USD_PER_100K_DELETES = 0.02;
+const USD_TO_BRL_ESTIMATE = 5.8;
+
+interface DailyMeterState {
+  dateKey: string;
+  reads: number;
+  writes: number;
+  deletes: number;
+  errors429: number;
+  cacheHits: number;
+  cacheMisses: number;
+  last429At?: string;
+  flows: Record<string, FirestoreFlowMetric>;
+}
+
+function todayKeySaoPaulo(): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+}
+
+let meter: DailyMeterState = {
+  dateKey: todayKeySaoPaulo(),
+  reads: 0,
+  writes: 0,
+  deletes: 0,
+  errors429: 0,
+  cacheHits: 0,
+  cacheMisses: 0,
+  flows: {},
+};
+
+function ensureCurrentDayMeter(): DailyMeterState {
+  const key = todayKeySaoPaulo();
+  if (meter.dateKey !== key) {
+    meter = {
+      dateKey: key,
+      reads: 0,
+      writes: 0,
+      deletes: 0,
+      errors429: 0,
+      cacheHits: 0,
+      cacheMisses: 0,
+      flows: {},
+    };
+  }
+  return meter;
+}
+
+export function recordFirestoreMetric(
+  op: 'read' | 'write' | 'delete' | '429' | 'cache_hit' | 'cache_miss',
+  flow = 'other',
+  count = 1,
+): void {
+  const m = ensureCurrentDayMeter();
+  const safeCount = Math.max(0, Math.round(count));
+  if (op === 'cache_hit') {
+    m.cacheHits += safeCount;
+    return;
+  }
+  if (op === 'cache_miss') {
+    m.cacheMisses += safeCount;
+    return;
+  }
+  if (!m.flows[flow]) {
+    m.flows[flow] = { flow, reads: 0, writes: 0, deletes: 0, errors429: 0 };
+  }
+  if (op === 'read') {
+    m.reads += safeCount;
+    m.flows[flow].reads += safeCount;
+  } else if (op === 'write') {
+    m.writes += safeCount;
+    m.flows[flow].writes += safeCount;
+  } else if (op === 'delete') {
+    m.deletes += safeCount;
+    m.flows[flow].deletes += safeCount;
+  } else if (op === '429') {
+    m.errors429 += safeCount;
+    m.flows[flow].errors429 += safeCount;
+    m.last429At = new Date().toISOString();
+  }
+}
+
+export function getFirestoreUsageSnapshot(
+  alertDailyReadsThreshold = 2000,
+  alertDailyWritesThreshold = 1000,
+): FirestoreUsageSnapshot {
+  const m = ensureCurrentDayMeter();
+  const estimatedCostUsd =
+    (m.reads / 100_000) * USD_PER_100K_READS +
+    (m.writes / 100_000) * USD_PER_100K_WRITES +
+    (m.deletes / 100_000) * USD_PER_100K_DELETES;
+  const estimatedCostBrl = estimatedCostUsd * USD_TO_BRL_ESTIMATE;
+  const readsExceeded = m.reads >= alertDailyReadsThreshold;
+  const writesExceeded = m.writes >= alertDailyWritesThreshold;
+  const alertTriggered = readsExceeded || writesExceeded || m.errors429 > 0;
+  let alertMessage: string | undefined;
+  if (m.errors429 > 0) {
+    alertMessage = `Foram detectados ${m.errors429} erro(s) 429/cota hoje. Cache local ativo com recuo automático.`;
+  } else if (readsExceeded || writesExceeded) {
+    alertMessage = `Consumo diário acima do alerta configurado (${m.reads}/${alertDailyReadsThreshold} leituras, ${m.writes}/${alertDailyWritesThreshold} gravações).`;
+  }
+  return {
+    dateKey: m.dateKey,
+    reads: m.reads,
+    writes: m.writes,
+    deletes: m.deletes,
+    errors429: m.errors429,
+    estimatedCostUsd: Number(estimatedCostUsd.toFixed(4)),
+    estimatedCostBrl: Number(estimatedCostBrl.toFixed(4)),
+    alertDailyReadsThreshold,
+    alertDailyWritesThreshold,
+    alertTriggered,
+    alertMessage,
+    cacheHits: m.cacheHits,
+    cacheMisses: m.cacheMisses,
+    last429At: m.last429At,
+    flows: Object.values(m.flows).sort((a, b) => b.reads + b.writes - (a.reads + a.writes)),
+  };
+}
+
+export function resetFirestoreMeterForTest(): void {
+  meter = {
+    dateKey: todayKeySaoPaulo(),
+    reads: 0,
+    writes: 0,
+    deletes: 0,
+    errors429: 0,
+    cacheHits: 0,
+    cacheMisses: 0,
+    flows: {},
+  };
+}
+
+function isQuotaErrorResponse(status: number, bodyText: string): boolean {
+  if (status === 429) return true;
+  const lower = bodyText.toLowerCase();
+  return (
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota limit exceeded') ||
+    lower.includes('quota exceeded')
+  );
+}
+
+async function fetchWithQuotaBackoff(
+  url: string,
+  init: RequestInit,
+  flow: string,
+): Promise<Response> {
+  const delays = [600, 1500];
+  let lastRes: Response | null = null;
+  let lastTxt = '';
+  for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+    const res = await fetch(url, init);
+    if (res.ok || res.status === 404) return res;
+    const txt = await res.clone().text().catch(() => '');
+    lastRes = res;
+    lastTxt = txt;
+    if (isQuotaErrorResponse(res.status, txt)) {
+      recordFirestoreMetric('429', flow, 1);
+      if (attempt < delays.length) {
+        await new Promise((r) => setTimeout(r, delays[attempt]));
+        continue;
+      }
+      throw new FirestoreQuotaError(
+        'Cota ou limite temporário do Firestore atingido (429). Exibindo dados em cache local; tente novamente em instantes.',
+      );
+    }
+    return res;
+  }
+  if (lastRes && isQuotaErrorResponse(lastRes.status, lastTxt)) {
+    throw new FirestoreQuotaError();
+  }
+  return lastRes!;
+}
+
+export async function fsGetDoc<T>(idToken: string, docPath: string, flow = 'doc_get'): Promise<T | null> {
   const { baseUrl } = getEndpoints();
   const clean = docPath.replace(/^\/+/, '');
-  const res = await fetch(`${baseUrl}/${clean}`, {
-    headers: { Authorization: `Bearer ${idToken}` },
-  });
+  const res = await fetchWithQuotaBackoff(
+    `${baseUrl}/${clean}`,
+    { headers: { Authorization: `Bearer ${idToken}` } },
+    flow,
+  );
+  recordFirestoreMetric('read', flow, 1);
   if (res.status === 404) return null;
   if (!res.ok) {
     const txt = await res.text().catch(() => '');
@@ -120,7 +317,8 @@ export async function fsGetDoc<T>(idToken: string, docPath: string): Promise<T |
 export async function fsListCollection<T>(
   idToken: string,
   collectionPath: string,
-  pageSize = 500,
+  pageSize = 200,
+  flow = 'collection_list',
 ): Promise<T[]> {
   const { baseUrl } = getEndpoints();
   const clean = collectionPath.replace(/^\/+/, '');
@@ -153,13 +351,20 @@ export async function fsListCollection<T>(
     headers.Authorization = `Bearer ${idToken}`;
   }
 
-  const res = await fetch(queryUrl, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ structuredQuery }),
-  });
+  const res = await fetchWithQuotaBackoff(
+    queryUrl,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ structuredQuery }),
+    },
+    flow,
+  );
 
-  if (res.status === 404) return [];
+  if (res.status === 404) {
+    recordFirestoreMetric('read', flow, 1);
+    return [];
+  }
   if (!res.ok) {
     const txt = await res.text().catch(() => '');
     throw new Error(`Firestore QUERY ${clean} falhou (${res.status}): ${txt.slice(0, 240)}`);
@@ -172,6 +377,8 @@ export async function fsListCollection<T>(
     const parsed = decodeDocument<T>(row.document);
     if (parsed) out.push(parsed);
   }
+  // Firestore bills at least 1 read for empty query, otherwise 1 read per returned document
+  recordFirestoreMetric('read', flow, Math.max(1, out.length));
   return out;
 }
 
@@ -180,6 +387,7 @@ export async function fsCreateDoc(
   docPath: string,
   data: Record<string, unknown>,
   serverTimeFields: Array<'createdAt' | 'updatedAt'> = ['createdAt', 'updatedAt'],
+  flow = 'doc_write',
 ): Promise<void> {
   const { docPrefix, commitUrl } = getEndpoints();
   const clean = docPath.replace(/^\/+/, '');
@@ -199,18 +407,23 @@ export async function fsCreateDoc(
     })),
   };
 
-  const res = await fetch(commitUrl, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-      'Content-Type': 'application/json',
+  const res = await fetchWithQuotaBackoff(
+    commitUrl,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ writes: [write] }),
     },
-    body: JSON.stringify({ writes: [write] }),
-  });
+    flow,
+  );
   if (!res.ok) {
     const txt = await res.text().catch(() => '');
     throw new Error(`Firestore CREATE ${clean} falhou (${res.status}): ${txt.slice(0, 300)}`);
   }
+  recordFirestoreMetric('write', flow, 1);
 }
 
 export async function fsUpdateDoc(
@@ -218,6 +431,7 @@ export async function fsUpdateDoc(
   docPath: string,
   fieldsData: Record<string, unknown>,
   includeUpdatedAt = true,
+  flow = 'doc_write',
 ): Promise<void> {
   const { docPrefix, commitUrl } = getEndpoints();
   const clean = docPath.replace(/^\/+/, '');
@@ -239,32 +453,42 @@ export async function fsUpdateDoc(
     write.updateTransforms = [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }];
   }
 
-  const res = await fetch(commitUrl, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-      'Content-Type': 'application/json',
+  const res = await fetchWithQuotaBackoff(
+    commitUrl,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ writes: [write] }),
     },
-    body: JSON.stringify({ writes: [write] }),
-  });
+    flow,
+  );
   if (!res.ok) {
     const txt = await res.text().catch(() => '');
     throw new Error(`Firestore UPDATE ${clean} falhou (${res.status}): ${txt.slice(0, 300)}`);
   }
+  recordFirestoreMetric('write', flow, 1);
 }
 
-export async function fsDeleteDoc(idToken: string, docPath: string): Promise<void> {
+export async function fsDeleteDoc(idToken: string, docPath: string, flow = 'doc_delete'): Promise<void> {
   const { baseUrl } = getEndpoints();
   const clean = docPath.replace(/^\/+/, '');
-  const res = await fetch(`${baseUrl}/${clean}`, {
-    method: 'DELETE',
-    headers: { Authorization: `Bearer ${idToken}` },
-  });
+  const res = await fetchWithQuotaBackoff(
+    `${baseUrl}/${clean}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${idToken}` },
+    },
+    flow,
+  );
   if (res.status === 404) return;
   if (!res.ok) {
     const txt = await res.text().catch(() => '');
     throw new Error(`Firestore DELETE ${clean} falhou (${res.status}): ${txt.slice(0, 200)}`);
   }
+  recordFirestoreMetric('delete', flow, 1);
 }
 
 export async function storageUploadEncrypted(

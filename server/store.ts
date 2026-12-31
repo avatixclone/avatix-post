@@ -2,6 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   AccountStatus,
+  AdsAccount,
+  AdsAddonConfig,
+  AdsAuditEntry,
+  AdsCampaign,
+  AdsDailyPoint,
+  AdsSubscriptionStatus,
   McpAuditLogEntry,
   McpScope,
   MetaDiscoveryDiagnostic,
@@ -145,9 +151,30 @@ export interface StoredMcpKey {
   scopes: McpScope[];
   requireConfirmPublish: boolean;
   requireConfirmBatchDelete: boolean;
+  allowAdsActions?: boolean;
   lastUsedAt?: string;
   createdAt: string;
   revokedAt?: string;
+}
+
+export interface StoredAdsSubscription {
+  userId: string;
+  status: AdsSubscriptionStatus;
+  expiresAt?: string;
+  asaasPaymentId?: string;
+  emailAlertsEnabled: boolean;
+  selectedAccountIds: string[];
+  updatedAt: string;
+}
+
+export interface StoredAdsAccount extends AdsAccount {
+  encryptedAccessToken?: string;
+  encryptedRefreshToken?: string;
+}
+
+export interface FirestoreAlertThresholds {
+  dailyReads: number;
+  dailyWrites: number;
 }
 
 export interface StoredSchedulerState {
@@ -176,6 +203,13 @@ export interface Database {
   adminPasscodeHash?: string;
   lastKnownAppUrl?: string;
   schedulerState?: StoredSchedulerState;
+  firestoreAlertThresholds?: FirestoreAlertThresholds;
+  adsAddonConfig?: AdsAddonConfig;
+  adsSubscriptions?: StoredAdsSubscription[];
+  adsAccounts?: StoredAdsAccount[];
+  adsCampaigns?: AdsCampaign[];
+  adsDailySeries?: Record<string, AdsDailyPoint[]>;
+  adsAuditLogs?: AdsAuditEntry[];
 }
 
 const DEFAULT_PLANS: Plan[] = [
@@ -240,6 +274,23 @@ function ensureDirs(): void {
   fs.mkdirSync(UPLOADS_TMP_DIR, { recursive: true });
 }
 
+export const DEFAULT_ADS_ADDON_CONFIG: AdsAddonConfig = {
+  enabled: true,
+  billingActive: false, // Must be confirmed by Elizandro in Admin before charging live!
+  name: 'Pacote Anúncios',
+  subtitle: 'Google Ads, Meta Ads e YouTube Ads em um só lugar',
+  priceMonthlyCents: 2990,
+  includedAdAccounts: 3,
+  extraAdAccountCents: 990,
+  includedNetworks: ['google_ads', 'meta_ads', 'youtube_ads'],
+  trialDays: 0,
+};
+
+export const DEFAULT_FIRESTORE_ALERT_THRESHOLDS: FirestoreAlertThresholds = {
+  dailyReads: 2000,
+  dailyWrites: 1000,
+};
+
 function createEmptyDb(): Database {
   return {
     users: [],
@@ -258,6 +309,13 @@ function createEmptyDb(): Database {
       lastProcessedCount: 0,
       recentRuns: [],
     },
+    firestoreAlertThresholds: { ...DEFAULT_FIRESTORE_ALERT_THRESHOLDS },
+    adsAddonConfig: { ...DEFAULT_ADS_ADDON_CONFIG },
+    adsSubscriptions: [],
+    adsAccounts: [],
+    adsCampaigns: [],
+    adsDailySeries: {},
+    adsAuditLogs: [],
   };
 }
 
@@ -282,6 +340,19 @@ export function getDb(): Database {
       } else if (!Array.isArray(cachedDb.schedulerState.recentRuns)) {
         cachedDb.schedulerState.recentRuns = [];
       }
+      if (!cachedDb.firestoreAlertThresholds) {
+        cachedDb.firestoreAlertThresholds = { ...DEFAULT_FIRESTORE_ALERT_THRESHOLDS };
+      }
+      if (!cachedDb.adsAddonConfig) {
+        cachedDb.adsAddonConfig = { ...DEFAULT_ADS_ADDON_CONFIG };
+      }
+      if (!Array.isArray(cachedDb.adsSubscriptions)) cachedDb.adsSubscriptions = [];
+      if (!Array.isArray(cachedDb.adsAccounts)) cachedDb.adsAccounts = [];
+      if (!Array.isArray(cachedDb.adsCampaigns)) cachedDb.adsCampaigns = [];
+      if (!cachedDb.adsDailySeries || typeof cachedDb.adsDailySeries !== 'object') {
+        cachedDb.adsDailySeries = {};
+      }
+      if (!Array.isArray(cachedDb.adsAuditLogs)) cachedDb.adsAuditLogs = [];
       let upgradedAdmin = false;
       for (const u of cachedDb.users) {
         if (applyLifetimeAdminPrivileges(u)) upgradedAdmin = true;
@@ -488,6 +559,7 @@ export function toPublicMcpKey(key: StoredMcpKey): PublicMcpKey {
     scopes: key.scopes,
     requireConfirmPublish: key.requireConfirmPublish,
     requireConfirmBatchDelete: key.requireConfirmBatchDelete,
+    allowAdsActions: Boolean(key.allowAdsActions),
     lastUsedAt: key.lastUsedAt,
     createdAt: key.createdAt,
     revokedAt: key.revokedAt,
@@ -590,11 +662,11 @@ export function computeStorageSummary(userId: string, plan: Plan): StorageSummar
 }
 
 export function isLifetimeAdminUser(user: Pick<StoredUser, 'email' | 'role'>): boolean {
-  return user.email.trim().toLowerCase() === ADMIN_EMAIL || user.role === 'admin';
+  return (user.email || '').trim().toLowerCase() === ADMIN_EMAIL || user.role === 'admin';
 }
 
 export function applyLifetimeAdminPrivileges(user: StoredUser): boolean {
-  if (user.email.trim().toLowerCase() !== ADMIN_EMAIL) return false;
+  if ((user.email || '').trim().toLowerCase() !== ADMIN_EMAIL) return false;
   let changed = false;
   if (user.role !== 'admin') {
     user.role = 'admin';

@@ -1,7 +1,7 @@
-import React from 'react';
-import { ArrowRight, Check, Lock, ShieldCheck } from 'lucide-react';
-import { PROVIDER_META, type Plan, type SocialProvider } from '../types';
-import { formatCurrencyBRL } from '../lib/api';
+import React, { useEffect, useState } from 'react';
+import { ArrowRight, Check, Lock, Megaphone, ShieldCheck } from 'lucide-react';
+import { PROVIDER_META, type AdsAddonConfig, type Plan, type SocialProvider } from '../types';
+import { apiRequest, formatCurrencyBRL } from '../lib/api';
 import { BrandMark, PWAInstallButton } from './BrandMark';
 
 interface LandingPageProps {
@@ -24,6 +24,20 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   onOpenAuth,
   onNavigateLegal,
 }) => {
+  const [adsAddon, setAdsAddon] = useState<AdsAddonConfig | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    apiRequest<{ addonConfig: AdsAddonConfig }>('/api/ads/config')
+      .then((res) => {
+        if (active && res.addonConfig?.enabled) setAdsAddon(res.addonConfig);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
   return (
     <div className="min-h-screen bg-[#FAFAFA] text-[#1B1429]">
       {/* 3-Zone Top Bar Contract */}
@@ -336,6 +350,39 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               );
             })}
           </div>
+
+          {adsAddon && (
+            <div className="mt-8 flex flex-wrap items-center justify-between gap-6 rounded-2xl border-2 border-[#D8CEF0] bg-white p-6 sm:p-7">
+              <div className="max-w-2xl">
+                <p className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-[#5B21B6]">
+                  <Megaphone className="h-4 w-4" /> Pacote opcional
+                </p>
+                <h3 className="mt-1 text-2xl font-extrabold text-[#140B24]">{adsAddon.name}</h3>
+                <p className="mt-1 text-sm text-[#584E6E]">{adsAddon.subtitle}</p>
+                <p className="mt-2 font-mono text-xs text-[#584E6E]">
+                  Inclui {adsAddon.includedAdAccounts} contas de anúncio · Conta extra:{' '}
+                  {formatCurrencyBRL(adsAddon.extraAdAccountCents)}/mês · Zero comissão sobre verba
+                </p>
+              </div>
+              <div className="text-left sm:text-right">
+                <p className="font-display text-3xl font-extrabold text-[#140B24] tabular-nums">
+                  {adsAddon.billingActive
+                    ? `${formatCurrencyBRL(adsAddon.priceMonthlyCents)}`
+                    : 'Em breve'}
+                  {adsAddon.billingActive && (
+                    <span className="text-sm font-medium text-[#584E6E]">/mês</span>
+                  )}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onOpenAuth('register')}
+                  className="mt-3 min-h-[44px] rounded-xl bg-[#5B21B6] px-5 text-sm font-bold text-white hover:bg-[#4C1D95]"
+                >
+                  {adsAddon.billingActive ? 'Conhecer Pacote Anúncios' : 'Ver prévia gratuita'}
+                </button>
+              </div>
+            </div>
+          )}
         </section>
 
         {/* Security & Commitments */}

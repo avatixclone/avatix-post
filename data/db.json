@@ -196,6 +196,26 @@
   "payments": [],
   "auditLogs": [
     {
+      "id": "log_51dd1374d8636eac",
+      "action": "lgpd_delete",
+      "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
+      "createdAt": "2026-12-30T20:39:04.235Z"
+    },
+    {
+      "id": "log_20aa9a7334189f1c",
+      "userId": "usr_55329f581e228e97",
+      "action": "media_upload",
+      "detail": "Arquivo reel_vertical_42mb.mp4 (42.0 MB) salvo em partes com criptografia AES-256-GCM.",
+      "createdAt": "2026-12-30T20:39:04.177Z"
+    },
+    {
+      "id": "log_65dd93608ba98897",
+      "userId": "usr_55329f581e228e97",
+      "action": "user_register",
+      "detail": "Novo cadastro na demo gratuita: meta_http_verify_1798663142702@avatix.test",
+      "createdAt": "2026-12-30T20:39:02.909Z"
+    },
+    {
       "id": "log_b5659dae920d8ba0",
       "action": "lgpd_delete",
       "detail": "Conta, arquivos e tokens do cliente excluídos por solicitação LGPD.",
@@ -705,6 +725,33 @@
     "lastProcessedCount": 0,
     "recentRuns": [
       {
+        "ranAt": "2026-12-31T08:06:31.170Z",
+        "trigger": "startup_recovery",
+        "dueCount": 0,
+        "processedCount": 0,
+        "succeededCount": 0,
+        "partialCount": 0,
+        "failedCount": 0
+      },
+      {
+        "ranAt": "2026-12-30T20:37:26.496Z",
+        "trigger": "startup_recovery",
+        "dueCount": 0,
+        "processedCount": 0,
+        "succeededCount": 0,
+        "partialCount": 0,
+        "failedCount": 0
+      },
+      {
+        "ranAt": "2026-12-30T20:34:09.309Z",
+        "trigger": "startup_recovery",
+        "dueCount": 0,
+        "processedCount": 0,
+        "succeededCount": 0,
+        "partialCount": 0,
+        "failedCount": 0
+      },
+      {
         "ranAt": "2026-12-30T20:19:38.985Z",
         "trigger": "startup_recovery",
         "dueCount": 0,
@@ -804,8 +851,8 @@
         "failedCount": 0
       }
     ],
-    "nextRunAt": "2026-12-30T20:20:22.485Z",
-    "lastRunAt": "2026-12-30T20:20:07.485Z",
+    "nextRunAt": "2026-12-31T08:16:44.702Z",
+    "lastRunAt": "2026-12-31T08:16:29.702Z",
     "lastTrigger": "interval"
   },
   "lastKnownAppUrl": "https://ais-dev-ufrvokcn4hxco767bk2nvh-617682738099.us-east1.run.app"

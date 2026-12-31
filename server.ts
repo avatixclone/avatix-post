@@ -41,6 +41,12 @@ import {
   writeUploadMeta,
 } from './server/chunkedUpload.ts';
 import {
+  cleanupExpiredDeliveryAssets,
+  getPreparedDeliveryAsset,
+  logMetaDeliveryEvent,
+  prepareMetaDeliveryAsset,
+} from './server/mediaDelivery.ts';
+import {
   getSchedulerStatusSnapshot,
   loadDecryptedMediaBuffer,
   publishPostById,
@@ -81,6 +87,7 @@ import {
   ADMIN_EMAIL,
   APP_TIMEZONE,
   DATA_DIR,
+  DEFAULT_FIRESTORE_ALERT_THRESHOLDS,
   MEDIA_DIR,
   THUMBS_DIR,
   UPLOADS_TMP_DIR,
@@ -114,6 +121,7 @@ import {
   type StoredUser,
 } from './server/store.ts';
 import { verifyFirebaseIdToken, type VerifiedFirebaseUser } from './server/firebaseAuth.ts';
+import { getFirestoreUsageSnapshot } from './server/firestoreRest.ts';
 import {
   cleanupMediaOriginalInFirestore,
   deleteAccountFromFirestore,
@@ -122,6 +130,7 @@ import {
   deleteMediaFromFirestore,
   deletePostFromFirestore,
   ensureAndHydrateUserFromFirestore,
+  ensureAndHydrateUserFromFirestoreWithMeta,
   persistAccountToFirestore,
   persistHashtagToFirestore,
   persistMcpKeyToFirestore,
@@ -131,6 +140,19 @@ import {
   syncUserProfileToFirestore,
   updateMediaOrderInFirestore,
 } from './server/firestoreSync.ts';
+import {
+  activateAdsAddonAfterPayment,
+  adjustCampaignBudgetWithConfirmation,
+  buildAdsAdminOverview,
+  buildAdsOverview,
+  changeCampaignStatusWithConfirmation,
+  createDraftCampaignFromPost,
+  getAdsAddonConfig,
+  grantAdsAccessByAdmin,
+  resolveUserAdsAccess,
+  setSelectedAdsAccounts,
+  updateAdsAddonConfig,
+} from './server/ads.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const SESSION_COOKIE = 'avatix_session';
@@ -152,6 +174,7 @@ interface AuthedRequest extends Request {
   authSource?: 'bearer' | 'cookie';
   firebaseIdToken?: string;
   firebaseUser?: VerifiedFirebaseUser;
+  quotaWarning?: string;
 }
 
 function parseCookies(header?: string): Record<string, string> {
@@ -197,11 +220,13 @@ function isSameOrigin(req: Request): boolean {
 async function extractUserAsync(
   req: AuthedRequest,
   forceFirestoreRefresh = false,
+  allowManualRefresh = false,
 ): Promise<{
   user: StoredUser | null;
   source?: 'bearer' | 'cookie';
   firebaseIdToken?: string;
   firebaseUser?: VerifiedFirebaseUser;
+  quotaWarning?: string;
 }> {
   const authHeader = req.headers.authorization;
   const explicitFirebaseHeader = String(req.headers['x-firebase-id-token'] || '').trim();
@@ -217,14 +242,21 @@ async function extractUserAsync(
     const fbUser = await verifyFirebaseIdToken(bearerToken);
     if (fbUser) {
       let found = getDb().users.find((u) => u.id === fbUser.uid) ?? null;
-      if (!found || forceFirestoreRefresh) {
-        found = await ensureAndHydrateUserFromFirestore(bearerToken, fbUser);
+      let quotaWarning: string | undefined;
+      if (!found || forceFirestoreRefresh || allowManualRefresh) {
+        const resMeta = await ensureAndHydrateUserFromFirestoreWithMeta(bearerToken, fbUser, {
+          force: forceFirestoreRefresh,
+          allowManualRefresh,
+        });
+        found = resMeta.user;
+        quotaWarning = resMeta.quotaWarning;
       }
       return {
         user: found,
         source: 'bearer',
         firebaseIdToken: bearerToken,
         firebaseUser: fbUser,
+        quotaWarning,
       };
     }
   }
@@ -233,14 +265,21 @@ async function extractUserAsync(
     const fbUser = await verifyFirebaseIdToken(explicitFirebaseHeader);
     if (fbUser) {
       let found = getDb().users.find((u) => u.id === fbUser.uid) ?? null;
-      if (!found || forceFirestoreRefresh) {
-        found = await ensureAndHydrateUserFromFirestore(explicitFirebaseHeader, fbUser);
+      let quotaWarning: string | undefined;
+      if (!found || forceFirestoreRefresh || allowManualRefresh) {
+        const resMeta = await ensureAndHydrateUserFromFirestoreWithMeta(explicitFirebaseHeader, fbUser, {
+          force: forceFirestoreRefresh,
+          allowManualRefresh,
+        });
+        found = resMeta.user;
+        quotaWarning = resMeta.quotaWarning;
       }
       return {
         user: found,
         source: 'bearer',
         firebaseIdToken: explicitFirebaseHeader,
         firebaseUser: fbUser,
+        quotaWarning,
       };
     }
   }
@@ -257,9 +296,11 @@ async function extractUserAsync(
 }
 
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const forceRefresh = req.path === '/api/dashboard' && req.method === 'GET';
-  void extractUserAsync(req, forceRefresh)
-    .then(({ user, source, firebaseIdToken, firebaseUser }) => {
+  // Firestore economy: never unconditionally force-refresh on every GET /api/dashboard.
+  // Only allow explicit manual refresh when ?fresh=1 (still debounced server-side >= 15s).
+  const wantsFresh = req.path === '/api/dashboard' && req.method === 'GET' && req.query.fresh === '1';
+  void extractUserAsync(req, false, wantsFresh)
+    .then(({ user, source, firebaseIdToken, firebaseUser, quotaWarning }) => {
       if (!user) {
         res.status(401).json({ error: 'Sessão expirada ou não autenticada.' });
         return;
@@ -276,6 +317,7 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
       req.authSource = source;
       req.firebaseIdToken = firebaseIdToken;
       req.firebaseUser = firebaseUser;
+      req.quotaWarning = quotaWarning;
       if (firebaseIdToken && firebaseUser) {
         // Maintain HttpOnly session cookie so <img> thumbnail requests work seamlessly too
         setSessionCookie(res, signSessionToken({ uid: user.id, role: user.role }));
@@ -285,8 +327,11 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     .catch((err) => {
       const detail = err instanceof Error ? err.message : String(err);
       console.error('[Auth/Firestore Sync]', detail);
-      res.status(500).json({
-        error: `Falha ao sincronizar sessão com o Firestore: ${detail.slice(0, 180)}`,
+      const isQuota = /429|RESOURCE_EXHAUSTED|Quota limit/i.test(detail);
+      res.status(isQuota ? 429 : 500).json({
+        error: isQuota
+          ? 'Limite de cota do Firestore atingido temporariamente. Aguarde alguns segundos e tente novamente.'
+          : `Falha ao sincronizar sessão com o Firestore: ${detail.slice(0, 180)}`,
       });
     });
 }
@@ -329,7 +374,7 @@ function buildFallbackThumbSvg(filename: string, mediaType: 'image' | 'video'): 
   </svg>`;
 }
 
-function buildDashboardSnapshot(user: StoredUser, req?: Request): DashboardSnapshot {
+function buildDashboardSnapshot(user: StoredUser, req?: Request, quotaWarning?: string): DashboardSnapshot {
   const db = getDb();
   const plan = getUserPlan(user);
   const userMedia = db.media
@@ -427,6 +472,9 @@ function buildDashboardSnapshot(user: StoredUser, req?: Request): DashboardSnaps
     scheduler: getSchedulerStatusSnapshot(user.id),
     missingMetaHandlesFromHistory: Array.from(missingMap.values()).slice(0, 12),
     duplicateAccountsCount,
+    quotaWarning,
+    adsAddonConfig: getAdsAddonConfig(),
+    adsAccess: resolveUserAdsAccess(user),
   };
 }
 
@@ -502,6 +550,12 @@ function buildAdminSnapshot(): AdminSnapshot {
         igUsername: a.igUsername,
         diagnostic: a.metaDiagnostic!,
       })),
+    firestoreUsage: getFirestoreUsageSnapshot(
+      db.firestoreAlertThresholds?.dailyReads ?? DEFAULT_FIRESTORE_ALERT_THRESHOLDS.dailyReads,
+      db.firestoreAlertThresholds?.dailyWrites ?? DEFAULT_FIRESTORE_ALERT_THRESHOLDS.dailyWrites,
+    ),
+    adsAddonConfig: getAdsAddonConfig(),
+    adsAdminOverview: buildAdsAdminOverview(),
   };
 }
 
@@ -547,6 +601,32 @@ async function bootstrapServer() {
     next();
   });
   app.use(express.json({ limit: '25mb' }));
+  // Return structured JSON-RPC error when /api/mcp receives payloads > 25 MB (HTTP 413)
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    const anyErr = err as { type?: string; status?: number };
+    if (anyErr?.type === 'entity.too.large' || anyErr?.status === 413) {
+      if (req.path === '/api/mcp') {
+        res.status(413).json({
+          jsonrpc: '2.0',
+          id: null,
+          error: {
+            code: -32600,
+            message:
+              'Corpo JSON acima do limite de 25 MB do servidor (Base64 aumenta o tamanho em ~33%). Para vídeos grandes, envie via mediaUrl HTTPS ou use as ferramentas em partes: iniciar_upload_midia + enviar_parte_midia (partes de até 4 MB) + finalizar_upload_midia.',
+          },
+        });
+        return;
+      }
+      if (req.path.startsWith('/api/')) {
+        res.status(413).json({
+          code: 'FILE_TOO_LARGE',
+          error: 'A requisição excedeu o limite de tamanho do servidor. Para vídeos grandes, o envio é feito em partes de 4 MB.',
+        });
+        return;
+      }
+    }
+    next(err);
+  });
 
   const keys = hasPersistentKeys();
   if (!keys.session || !keys.encryption) {
@@ -560,8 +640,10 @@ async function bootstrapServer() {
   fs.mkdirSync(UPLOADS_TMP_DIR, { recursive: true });
   getDb();
   cleanupStaleUploadSessions();
+  cleanupExpiredDeliveryAssets();
   setInterval(() => {
     cleanupStaleUploadSessions();
+    cleanupExpiredDeliveryAssets();
   }, 60 * 60 * 1000).unref();
   startScheduler();
 
@@ -736,7 +818,7 @@ async function bootstrapServer() {
   });
 
   app.get('/api/dashboard', requireAuth, (req: AuthedRequest, res) => {
-    res.json(buildDashboardSnapshot(req.user!, req));
+    res.json(buildDashboardSnapshot(req.user!, req, req.quotaWarning));
   });
 
   app.get('/api/auth/google/url', (req, res) => {
@@ -3331,59 +3413,304 @@ async function bootstrapServer() {
     res.status(404).end();
   });
 
-  // Temporary HMAC-signed public media endpoint required by Instagram & Threads Graph APIs
-  app.get('/api/media/public/:id', async (req, res) => {
-    const mediaId = String(req.params.id || '');
+  const parseSingleByteRange = (
+    rangeHeader: string | undefined,
+    totalSize: number,
+  ): { start: number; end: number } | 'invalid' | null => {
+    if (!rangeHeader || totalSize <= 0) return null;
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+    if (!match) return 'invalid';
+    const [, startStr, endStr] = match;
+    if (!startStr && !endStr) return 'invalid';
+    if (!startStr && endStr) {
+      const suffix = Number(endStr);
+      if (!Number.isFinite(suffix) || suffix <= 0) return 'invalid';
+      return { start: Math.max(0, totalSize - suffix), end: totalSize - 1 };
+    }
+    const start = Number(startStr);
+    const end = endStr ? Number(endStr) : totalSize - 1;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= totalSize || end < start) {
+      return 'invalid';
+    }
+    return { start, end: Math.min(end, totalSize - 1) };
+  };
+
+  // Temporary HMAC-signed public media endpoint required by Instagram & Threads Graph APIs.
+  // Supports HEAD, GET, full HTTP Byte Range (206 Partial Content), no cookies/login, no redirects, never serves .enc.
+  const handlePublicMediaDelivery = async (req: express.Request, res: express.Response) => {
+    const startedAt = Date.now();
+    const isHead = req.method === 'HEAD';
+    const mediaId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
     const exp = String(req.query.exp || '');
     const sig = String(req.query.sig || '');
+    const variant: 'original' | 'cover' | 'threads_720p' =
+      req.query.variant === 'cover'
+        ? 'cover'
+        : req.query.variant === 'threads_720p'
+          ? 'threads_720p'
+          : 'original';
+    const ua = String(req.headers['user-agent'] || '').slice(0, 80);
+    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+
     const db = getDb();
     const media = db.media.find((m) => m.id === mediaId);
     if (!media || media.originalDeletedAt) {
+      logMetaDeliveryEvent({ stage: 'public_fetch', method: req.method, mediaId, variant, status: 404, ua, elapsedMs: Date.now() - startedAt });
       res.status(404).end();
       return;
     }
-    if (!verifyMediaDownloadToken(media.id, media.userId, exp, sig)) {
+    if (!verifyMediaDownloadToken(media.id, media.userId, exp, sig, variant)) {
+      logMetaDeliveryEvent({ stage: 'public_fetch', method: req.method, mediaId, variant, status: 403, ua, elapsedMs: Date.now() - startedAt });
       res.status(403).end();
       return;
     }
 
-    const cached = getCachedSignedMedia(media.id);
-    if (cached) {
-      res.setHeader('Content-Type', cached.mimeType || media.mimeType || 'application/octet-stream');
+    const sendFileWithRange = (
+      filePath: string,
+      contentType: string,
+      downloadName: string,
+      etagSeed: string,
+    ) => {
+      const stat = fs.statSync(filePath);
+      const totalSize = stat.size;
+      const safeName = downloadName.replace(/[^a-zA-Z0-9._-]/g, '_');
+
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Cache-Control', 'no-store');
-      res.send(cached.buffer);
+      res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('ETag', `"${etagSeed}"`);
+
+      const parsedRange = parseSingleByteRange(rangeHeader, totalSize);
+      if (parsedRange === 'invalid') {
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.status(416).end();
+        logMetaDeliveryEvent({
+          stage: 'public_fetch',
+          method: req.method,
+          mediaId,
+          variant,
+          status: 416,
+          totalSize,
+          range: rangeHeader,
+          ua,
+          elapsedMs: Date.now() - startedAt,
+        });
+        return;
+      }
+
+      if (parsedRange) {
+        const chunkLen = parsedRange.end - parsedRange.start + 1;
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${totalSize}`);
+        res.setHeader('Content-Length', String(chunkLen));
+        if (isHead) {
+          res.end();
+          logMetaDeliveryEvent({
+            stage: 'public_fetch',
+            method: 'HEAD',
+            mediaId,
+            variant,
+            status: 206,
+            totalSize,
+            bytesSent: 0,
+            range: rangeHeader,
+            ua,
+            elapsedMs: Date.now() - startedAt,
+          });
+          return;
+        }
+        const rs = fs.createReadStream(filePath, {
+          start: parsedRange.start,
+          end: parsedRange.end,
+          highWaterMark: 256 * 1024,
+        });
+        req.on('close', () => rs.destroy());
+        rs.on('error', () => {
+          if (!res.headersSent) res.status(500).end();
+          else res.end();
+        });
+        rs.pipe(res);
+        logMetaDeliveryEvent({
+          stage: 'public_fetch',
+          method: 'GET',
+          mediaId,
+          variant,
+          status: 206,
+          totalSize,
+          bytesSent: chunkLen,
+          range: `bytes=${parsedRange.start}-${parsedRange.end}`,
+          ua,
+          elapsedMs: Date.now() - startedAt,
+        });
+        return;
+      }
+
+      res.status(200);
+      res.setHeader('Content-Length', String(totalSize));
+      if (isHead) {
+        res.end();
+        logMetaDeliveryEvent({
+          stage: 'public_fetch',
+          method: 'HEAD',
+          mediaId,
+          variant,
+          status: 200,
+          totalSize,
+          bytesSent: 0,
+          ua,
+          elapsedMs: Date.now() - startedAt,
+        });
+        return;
+      }
+      const rs = fs.createReadStream(filePath, { highWaterMark: 256 * 1024 });
+      req.on('close', () => rs.destroy());
+      rs.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.end();
+      });
+      rs.pipe(res);
+      logMetaDeliveryEvent({
+        stage: 'public_fetch',
+        method: 'GET',
+        mediaId,
+        variant,
+        status: 200,
+        totalSize,
+        bytesSent: totalSize,
+        ua,
+        elapsedMs: Date.now() - startedAt,
+      });
+    };
+
+    const sendBufferWithRange = (
+      buf: Buffer,
+      contentType: string,
+      downloadName: string,
+    ) => {
+      const totalSize = buf.length;
+      const safeName = downloadName.replace(/[^a-zA-Z0-9._-]/g, '_');
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('ETag', `"buf_${mediaId}_${totalSize}"`);
+
+      const parsedRange = parseSingleByteRange(rangeHeader, totalSize);
+      if (parsedRange === 'invalid') {
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.status(416).end();
+        return;
+      }
+      if (parsedRange) {
+        const slice = buf.subarray(parsedRange.start, parsedRange.end + 1);
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${totalSize}`);
+        res.setHeader('Content-Length', String(slice.length));
+        if (isHead) res.end();
+        else res.end(slice);
+        return;
+      }
+      res.status(200);
+      res.setHeader('Content-Length', String(totalSize));
+      if (isHead) res.end();
+      else res.end(buf);
+    };
+
+    // 1. Cover variant for Instagram Reels
+    if (variant === 'cover') {
+      let prepared = getPreparedDeliveryAsset(media.id);
+      if (!prepared && media.mediaType === 'video') {
+        try {
+          prepared = await prepareMetaDeliveryAsset(media, { provider: 'public_cover' });
+        } catch {
+          // ignore cover prep failure
+        }
+      }
+      if (prepared?.coverPath && fs.existsSync(prepared.coverPath)) {
+        sendFileWithRange(
+          prepared.coverPath,
+          'image/jpeg',
+          `cover_${media.id}.jpg`,
+          `cov_${media.id}_${fs.statSync(prepared.coverPath).size}`,
+        );
+        return;
+      }
+      res.status(404).end();
       return;
     }
 
+    // 2. Prefer verified, Meta-compliant disk delivery file (supports full Range/206 + HEAD + zero RAM)
+    const deliveryProfile = variant === 'threads_720p' ? 'threads_720p' : 'default';
+    const prepared = getPreparedDeliveryAsset(media.id, deliveryProfile);
+    if (prepared && fs.existsSync(prepared.filePath)) {
+      sendFileWithRange(
+        prepared.filePath,
+        prepared.mimeType || (media.mediaType === 'video' ? 'video/mp4' : media.mimeType || 'application/octet-stream'),
+        prepared.filename || `media_${media.id}.mp4`,
+        prepared.deliveredSha256.slice(0, 16),
+      );
+      return;
+    }
+
+    // 3. Prepare delivery file on disk on-demand when encrypted file exists (ensures Range/206 + faststart even after cold restart)
     if (media.encryptedFilePath) {
       try {
-        const resolved = safeResolveInside(MEDIA_DIR, media.encryptedFilePath);
-        if (fs.existsSync(resolved)) {
-          const { stream, plaintextSize } = await createDecryptedFileStream(resolved);
-          res.setHeader('Content-Type', media.mimeType || 'application/octet-stream');
-          res.setHeader('Content-Length', String(plaintextSize));
-          res.setHeader('Cache-Control', 'no-store');
-          stream.on('error', () => {
-            if (!res.headersSent) res.status(500).end();
-            else res.end();
-          });
-          stream.pipe(res);
+        const preparedOnDemand = await prepareMetaDeliveryAsset(media, {
+          provider: deliveryProfile === 'threads_720p' ? 'threads_on_demand_720p' : 'public_on_demand',
+          profile: deliveryProfile,
+          forceTranscode: deliveryProfile === 'threads_720p',
+        });
+        if (fs.existsSync(preparedOnDemand.filePath)) {
+          sendFileWithRange(
+            preparedOnDemand.filePath,
+            preparedOnDemand.mimeType,
+            preparedOnDemand.filename,
+            preparedOnDemand.deliveredSha256.slice(0, 16),
+          );
           return;
         }
-      } catch {
-        // Fall through to in-memory buffer fallback
+      } catch (prepErr) {
+        logMetaDeliveryEvent({
+          stage: 'public_prep_error',
+          mediaId,
+          profile: deliveryProfile,
+          status: 500,
+          error: prepErr instanceof Error ? prepErr.message : String(prepErr),
+        });
       }
     }
 
+    // 4. Small in-memory RAM cache fallback (<= 15 MB) with full Range/HEAD support
+    const cached = getCachedSignedMedia(media.id);
+    if (cached) {
+      const ext = media.mediaType === 'video' ? 'mp4' : 'jpg';
+      sendBufferWithRange(
+        cached.buffer,
+        media.mediaType === 'video' ? 'video/mp4' : cached.mimeType || media.mimeType || 'application/octet-stream',
+        `media_${media.id}.${ext}`,
+      );
+      return;
+    }
+
+    // 5. Fallback direct decrypt buffer (with Range/HEAD)
     const buffer = await loadDecryptedMediaBuffer(media);
     if (!buffer) {
       res.status(404).end();
       return;
     }
-    res.setHeader('Content-Type', media.mimeType || 'application/octet-stream');
-    res.setHeader('Cache-Control', 'no-store');
-    res.send(buffer);
-  });
+    const ext = media.mediaType === 'video' ? 'mp4' : 'jpg';
+    sendBufferWithRange(
+      buffer,
+      media.mediaType === 'video' ? 'video/mp4' : media.mimeType || 'application/octet-stream',
+      `media_${media.id}.${ext}`,
+    );
+  };
+
+  app.head('/api/media/public/:id', (req, res) => { void handlePublicMediaDelivery(req, res); });
+  app.get('/api/media/public/:id', (req, res) => { void handlePublicMediaDelivery(req, res); });
 
   app.post('/api/media/reorder', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
@@ -3867,13 +4194,19 @@ async function bootstrapServer() {
     }
     payment.status = 'CONFIRMED';
     payment.paidAt = new Date().toISOString();
-    user.planId = payment.planId;
-    user.subscriptionStatus = 'active';
-    user.cancelAtPeriodEnd = false;
-    user.accessUntil = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
-    await persistPaymentToFirestore(req.firebaseIdToken, payment, false);
-    await syncUserProfileToFirestore(req.firebaseIdToken, user);
-    addAuditLog('payment_confirmed', `Pagamento sandbox ${payment.asaasPaymentId} confirmado. Plano ${payment.planId} liberado preservando dados da demo.`, user.id);
+    if (payment.planId === 'addon_ads') {
+      activateAdsAddonAfterPayment(user.id, payment.asaasPaymentId, 30);
+      await persistPaymentToFirestore(req.firebaseIdToken, payment, false);
+      addAuditLog('ads_addon_confirmed', `Pacote Anúncios sandbox ${payment.asaasPaymentId} ativado.`, user.id);
+    } else {
+      user.planId = payment.planId;
+      user.subscriptionStatus = 'active';
+      user.cancelAtPeriodEnd = false;
+      user.accessUntil = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+      await persistPaymentToFirestore(req.firebaseIdToken, payment, false);
+      await syncUserProfileToFirestore(req.firebaseIdToken, user);
+      addAuditLog('payment_confirmed', `Pagamento sandbox ${payment.asaasPaymentId} confirmado. Plano ${payment.planId} liberado preservando dados da demo.`, user.id);
+    }
     saveDb();
     res.json({ payment, dashboard: buildDashboardSnapshot(user, req) });
   });
@@ -3927,11 +4260,16 @@ async function bootstrapServer() {
         payment.paidAt = new Date().toISOString();
         const user = db.users.find((u) => u.id === payment.userId);
         if (user) {
-          user.planId = payment.planId;
-          user.subscriptionStatus = 'active';
-          user.cancelAtPeriodEnd = false;
-          user.accessUntil = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
-          addAuditLog('webhook_asaas', `Webhook Asaas confirmou pagamento ${asaasId} (única vez).`, user.id);
+          if (payment.planId === 'addon_ads') {
+            activateAdsAddonAfterPayment(user.id, asaasId, 30);
+            addAuditLog('webhook_asaas_ads', `Webhook Asaas ativou Pacote Anúncios (${asaasId}).`, user.id);
+          } else {
+            user.planId = payment.planId;
+            user.subscriptionStatus = 'active';
+            user.cancelAtPeriodEnd = false;
+            user.accessUntil = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+            addAuditLog('webhook_asaas', `Webhook Asaas confirmou pagamento ${asaasId} (única vez).`, user.id);
+          }
         }
       }
       db.processedWebhookIds.push(eventKey);
@@ -4048,6 +4386,7 @@ async function bootstrapServer() {
       scopes,
       requireConfirmPublish: req.body?.requireConfirmPublish !== false,
       requireConfirmBatchDelete: req.body?.requireConfirmBatchDelete !== false,
+      allowAdsActions: req.body?.allowAdsActions === true,
       createdAt: new Date().toISOString(),
     };
 
@@ -4083,6 +4422,9 @@ async function bootstrapServer() {
     }
     if (typeof req.body?.requireConfirmBatchDelete === 'boolean') {
       key.requireConfirmBatchDelete = req.body.requireConfirmBatchDelete;
+    }
+    if (typeof req.body?.allowAdsActions === 'boolean') {
+      key.allowAdsActions = req.body.allowAdsActions;
     }
     await persistMcpKeyToFirestore(req.firebaseIdToken, key, false);
     addAuditLog('mcp_key_updated', `Permissões da chave MCP "${key.label}" atualizadas.`, user.id);
@@ -4268,6 +4610,190 @@ async function bootstrapServer() {
     );
     saveDb();
     res.json({ admin: buildAdminSnapshot() });
+  });
+
+  // ---- Anúncios (Google Ads, Meta Ads, YouTube via Google Ads) ----
+  app.get('/api/ads/config', (_req, res) => {
+    res.json({ addonConfig: getAdsAddonConfig() });
+  });
+
+  app.get('/api/ads/overview', requireAuth, (req: AuthedRequest, res) => {
+    const client = typeof req.query.client === 'string' ? req.query.client : undefined;
+    const forceSync = req.query.fresh === '1';
+    res.json(buildAdsOverview(req.user!, { client, forceSync }));
+  });
+
+  app.post('/api/ads/sync', requireAuth, (req: AuthedRequest, res) => {
+    const client = typeof req.body?.client === 'string' ? req.body.client : undefined;
+    res.json(buildAdsOverview(req.user!, { client, forceSync: true }));
+  });
+
+  app.post('/api/ads/accounts/select', requireAuth, (req: AuthedRequest, res) => {
+    const selectedAccountIds = Array.isArray(req.body?.selectedAccountIds)
+      ? req.body.selectedAccountIds.map((id: unknown) => String(id))
+      : [];
+    const emailAlertsEnabled =
+      typeof req.body?.emailAlertsEnabled === 'boolean' ? req.body.emailAlertsEnabled : undefined;
+    setSelectedAdsAccounts(req.user!, selectedAccountIds, emailAlertsEnabled);
+    res.json(buildAdsOverview(req.user!, { client: typeof req.body?.client === 'string' ? req.body.client : undefined }));
+  });
+
+  app.post('/api/ads/campaigns/:id/status', requireAuth, (req: AuthedRequest, res) => {
+    const targetStatus = req.body?.status === 'PAUSED' ? 'PAUSED' : 'ACTIVE';
+    const outcome = changeCampaignStatusWithConfirmation({
+      user: req.user!,
+      campaignId: String(req.params.id),
+      targetStatus,
+      confirmed: req.body?.confirmed === true,
+      source: 'web',
+    });
+    if (!outcome.ok) {
+      res.status(outcome.status || 400).json({ error: outcome.error });
+      return;
+    }
+    res.json({
+      campaign: outcome.campaign,
+      overview: buildAdsOverview(req.user!, { client: typeof req.body?.client === 'string' ? req.body.client : undefined }),
+    });
+  });
+
+  app.post('/api/ads/campaigns/:id/budget', requireAuth, (req: AuthedRequest, res) => {
+    const outcome = adjustCampaignBudgetWithConfirmation({
+      user: req.user!,
+      campaignId: String(req.params.id),
+      dailyBudgetCents: Number(req.body?.dailyBudgetCents || 0),
+      confirmed: req.body?.confirmed === true,
+      source: 'web',
+    });
+    if (!outcome.ok) {
+      res.status(outcome.status || 400).json({ error: outcome.error });
+      return;
+    }
+    res.json({
+      campaign: outcome.campaign,
+      overview: buildAdsOverview(req.user!, { client: typeof req.body?.client === 'string' ? req.body.client : undefined }),
+    });
+  });
+
+  app.post('/api/ads/campaigns/from-post', requireAuth, (req: AuthedRequest, res) => {
+    const outcome = createDraftCampaignFromPost({
+      user: req.user!,
+      postId: String(req.body?.postId || ''),
+      accountId: String(req.body?.accountId || ''),
+      name: String(req.body?.name || ''),
+      dailyBudgetCents: Number(req.body?.dailyBudgetCents || 2000),
+      days: Number(req.body?.days || 7),
+      destinationUrl: typeof req.body?.destinationUrl === 'string' ? req.body.destinationUrl : undefined,
+      audienceSummary: String(req.body?.audienceSummary || 'Brasil · Público semelhante'),
+      callToAction: typeof req.body?.callToAction === 'string' ? req.body.callToAction : undefined,
+      confirmed: req.body?.confirmed === true,
+    });
+    if (!outcome.ok) {
+      res.status(outcome.status || 400).json({ error: outcome.error });
+      return;
+    }
+    res.status(201).json({
+      campaign: outcome.campaign,
+      overview: buildAdsOverview(req.user!, { client: typeof req.body?.client === 'string' ? req.body.client : undefined }),
+    });
+  });
+
+  app.post('/api/ads/subscribe', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const config = getAdsAddonConfig();
+    if (!config.billingActive) {
+      res.status(400).json({
+        error:
+          'Assinatura do Pacote Anúncios aguardando ativação do preço final no painel Admin. Enquanto isso, você pode explorar o painel em modo demonstração.',
+      });
+      return;
+    }
+    const method: 'PIX' | 'CREDIT_CARD' = req.body?.method === 'CREDIT_CARD' ? 'CREDIT_CARD' : 'PIX';
+    const env: 'sandbox' | 'production' =
+      process.env.ASAAS_ENV === 'production' ? 'production' : 'sandbox';
+    const paymentId = newId('pay');
+    const asaasPaymentId = `pay_sbx_ads_${paymentId.replace('pay_', '')}`;
+    const pixCopyPaste =
+      method === 'PIX'
+        ? `00020126580014BR.GOV.BCB.PIX0136avatix-ads-${paymentId}5204000053039865405${(
+            config.priceMonthlyCents / 100
+          ).toFixed(2)}5802BR5911AVATIX POST6009SAO PAULO62070503***6304ABCD`
+        : undefined;
+
+    const payment = {
+      id: paymentId,
+      userId: user.id,
+      planId: 'addon_ads',
+      method,
+      status: 'PENDING' as const,
+      amountCents: config.priceMonthlyCents,
+      asaasPaymentId,
+      pixCopyPaste,
+      environment: env,
+      createdAt: new Date().toISOString(),
+    };
+    await persistPaymentToFirestore(req.firebaseIdToken, payment, true);
+    db.payments.push(payment);
+    addAuditLog(
+      'ads_addon_checkout',
+      `Cobrança ${env} (${method}) criada para ${config.name} (R$ ${(config.priceMonthlyCents / 100).toFixed(2)}).`,
+      user.id,
+    );
+    saveDb();
+    res.status(201).json({ payment, dashboard: buildDashboardSnapshot(user, req) });
+  });
+
+  app.patch('/api/admin/firestore-alerts', requireAdmin, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const dailyReads = Math.max(
+      100,
+      Math.round(Number(req.body?.dailyReadsThreshold ?? req.body?.dailyReads ?? db.firestoreAlertThresholds?.dailyReads ?? 2000)),
+    );
+    const dailyWrites = Math.max(
+      50,
+      Math.round(Number(req.body?.dailyWritesThreshold ?? req.body?.dailyWrites ?? db.firestoreAlertThresholds?.dailyWrites ?? 1000)),
+    );
+    db.firestoreAlertThresholds = { dailyReads, dailyWrites };
+    addAuditLog(
+      'admin_firestore_alerts',
+      `Alertas Firestore atualizados: ${dailyReads} leituras/dia, ${dailyWrites} gravações/dia.`,
+      req.user!.id,
+    );
+    saveDb();
+    res.json({ admin: buildAdminSnapshot() });
+  });
+
+  app.get('/api/admin/ads/overview', requireAdmin, (_req, res) => {
+    res.json(buildAdsAdminOverview());
+  });
+
+  app.patch('/api/admin/ads/config', requireAdmin, (req: AuthedRequest, res) => {
+    const updated = updateAdsAddonConfig(req.body || {});
+    addAuditLog(
+      'admin_ads_config',
+      `Pacote Anúncios atualizado: R$ ${(updated.priceMonthlyCents / 100).toFixed(2)}/mês, billingActive=${updated.billingActive}, ${updated.includedAdAccounts} conta(s).`,
+      req.user!.id,
+    );
+    saveDb();
+    res.json({ admin: buildAdminSnapshot(), config: updated });
+  });
+
+  app.post('/api/admin/ads/grant', requireAdmin, (req: AuthedRequest, res) => {
+    const targetUserId = String(req.body?.userId || '');
+    const grant = req.body?.grant !== false;
+    const days = typeof req.body?.days === 'number' ? req.body.days : undefined;
+    const sub = grantAdsAccessByAdmin({
+      targetUserId,
+      actorEmail: req.user!.email,
+      grant,
+      days,
+    });
+    if (!sub) {
+      res.status(404).json({ error: 'Usuário não encontrado.' });
+      return;
+    }
+    res.json({ admin: buildAdminSnapshot(), subscription: sub });
   });
 
   // ---- Vite Middleware (dev) or Static Dist (prod) ----

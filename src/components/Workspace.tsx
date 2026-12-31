@@ -6,6 +6,7 @@ import {
   Link2,
   ListChecks,
   LogOut,
+  Megaphone,
   Shield,
   Upload,
 } from 'lucide-react';
@@ -13,13 +14,14 @@ import type { DashboardSnapshot } from '../types';
 import { BrandMark, PWAInstallButton } from './BrandMark';
 import { AccountsTab } from './tabs/AccountsTab';
 import { AdminTab } from './tabs/AdminTab';
+import { AdsTab } from './tabs/AdsTab';
 import { CalendarTab } from './tabs/CalendarTab';
 import { McpTab } from './tabs/McpTab';
 import { PlanTab } from './tabs/PlanTab';
 import { QueueTab } from './tabs/QueueTab';
 import { UploadTab } from './tabs/UploadTab';
 
-export type WorkspaceTabId = 'upload' | 'calendar' | 'queue' | 'accounts' | 'plan' | 'mcp' | 'admin';
+export type WorkspaceTabId = 'upload' | 'calendar' | 'queue' | 'accounts' | 'ads' | 'plan' | 'mcp' | 'admin';
 
 interface WorkspaceProps {
   dashboard: DashboardSnapshot;
@@ -41,6 +43,7 @@ const CLIENT_NAV_ITEMS: Array<{
   { id: 'calendar', label: 'Calendário', icon: Calendar },
   { id: 'queue', label: 'Fila', icon: ListChecks },
   { id: 'accounts', label: 'Contas', icon: Link2 },
+  { id: 'ads', label: 'Anúncios', icon: Megaphone },
   { id: 'plan', label: 'Plano', icon: CreditCard },
   { id: 'mcp', label: 'Assistentes (MCP)', mobileLabel: 'MCP', icon: Bot },
 ];
@@ -63,6 +66,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({
   const [activeTab, setActiveTab] = useState<WorkspaceTabId>(
     initialTab === 'admin' && !allowAdminAccess ? 'upload' : initialTab,
   );
+  const [dismissedQuotaMsg, setDismissedQuotaMsg] = useState<string | null>(null);
 
   const hasLiveQueueActivity = Boolean(
     (dashboard.scheduler?.pendingScheduledCount ?? 0) > 0 ||
@@ -186,6 +190,21 @@ export const Workspace: React.FC<WorkspaceProps> = ({
         </header>
 
         <main className="mx-auto w-full max-w-6xl flex-1 px-4 pt-5 pb-24 sm:px-6 lg:px-8 lg:py-8">
+          {dashboard.quotaWarning && dismissedQuotaMsg !== dashboard.quotaWarning && (
+            <div
+              role="status"
+              className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-950"
+            >
+              <span>{dashboard.quotaWarning}</span>
+              <button
+                type="button"
+                onClick={() => setDismissedQuotaMsg(dashboard.quotaWarning || null)}
+                className="shrink-0 font-bold underline"
+              >
+                Dispensar
+              </button>
+            </div>
+          )}
           {activeTab === 'upload' && (
             <UploadTab
               dashboard={dashboard}
@@ -207,6 +226,12 @@ export const Workspace: React.FC<WorkspaceProps> = ({
           )}
           {activeTab === 'accounts' && (
             <AccountsTab dashboard={dashboard} onUpdate={onUpdate} />
+          )}
+          {activeTab === 'ads' && (
+            <AdsTab
+              dashboard={dashboard}
+              onGoToPlan={() => setActiveTab('plan')}
+            />
           )}
           {activeTab === 'plan' && (
             <PlanTab
@@ -238,7 +263,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({
         {/* Compact Mobile Bottom Tab Bar */}
         <nav
           aria-label="Navegação inferior"
-          className="fixed bottom-0 left-0 right-0 z-40 grid h-[60px] grid-cols-6 items-center border-t border-[#E4DFEE] bg-white/95 pb-safe backdrop-blur-md lg:hidden"
+          className="fixed bottom-0 left-0 right-0 z-40 grid h-[60px] grid-cols-7 items-center border-t border-[#E4DFEE] bg-white/95 pb-safe backdrop-blur-md lg:hidden"
         >
           {CLIENT_NAV_ITEMS.map((item) => {
             const Icon = item.icon;

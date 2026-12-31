@@ -9,6 +9,7 @@ import type {
   SocialProvider,
 } from '../src/types.ts';
 import { decryptString, signMediaDownloadToken } from './crypto.ts';
+import { logMetaDeliveryEvent, type PreparedMetaDeliveryAsset } from './mediaDelivery.ts';
 import { resolveRuntimeBaseUrl, type StoredAccount, type StoredMedia, type StoredPost } from './store.ts';
 
 export interface MetaAuthorizedPage extends MetaAuthorizedPageInfo {
@@ -45,6 +46,8 @@ export interface PublishNetworkOutput {
   publicUrl?: string;
   errorCode?: string;
   error?: string;
+  errorHint?: string;
+  transcodeNotice?: string;
 }
 
 const DEFAULT_LINKEDIN_VERSION = (process.env.LINKEDIN_API_VERSION || '202611').trim();
@@ -142,10 +145,22 @@ export function getCachedSignedMedia(mediaId: string): { buffer: Buffer; mimeTyp
   return { buffer: entry.buffer, mimeType: entry.mimeType };
 }
 
-export function buildSignedMediaUrl(media: StoredMedia, baseUrl?: string): string {
+export function buildSignedMediaUrl(
+  media: StoredMedia,
+  baseUrl?: string,
+  ttlSec = 1800,
+  variant: 'original' | 'threads_720p' = 'original',
+): string {
   const cleanBase = resolveRuntimeBaseUrl(baseUrl);
-  const { exp, sig } = signMediaDownloadToken(media.id, media.userId, 900);
-  return `${cleanBase}/api/media/public/${encodeURIComponent(media.id)}?exp=${exp}&sig=${encodeURIComponent(sig)}`;
+  const { exp, sig } = signMediaDownloadToken(media.id, media.userId, ttlSec, variant);
+  const variantParam = variant === 'original' ? '' : `variant=${variant}&`;
+  return `${cleanBase}/api/media/public/${encodeURIComponent(media.id)}?${variantParam}exp=${exp}&sig=${encodeURIComponent(sig)}`;
+}
+
+export function buildSignedCoverUrl(media: StoredMedia, baseUrl?: string, ttlSec = 1800): string {
+  const cleanBase = resolveRuntimeBaseUrl(baseUrl);
+  const { exp, sig } = signMediaDownloadToken(media.id, media.userId, ttlSec, 'cover');
+  return `${cleanBase}/api/media/public/${encodeURIComponent(media.id)}?variant=cover&exp=${exp}&sig=${encodeURIComponent(sig)}`;
 }
 
 interface RawMetaIgNode {
@@ -1872,35 +1887,216 @@ export async function fetchAccountProfile(
   }
 }
 
-async function pollContainerUntilReady(
-  url: string,
-  secrets: Array<string | undefined>,
-  maxAttempts = 8,
-): Promise<{ ok: boolean; error?: string; code?: string }> {
-  for (let i = 0; i < maxAttempts; i += 1) {
-    await new Promise((r) => setTimeout(r, 1500));
-    const res = await fetch(url);
+interface PollContainerOptions {
+  url: string;
+  fallbackUrl?: string;
+  provider: 'instagram' | 'threads';
+  mediaId: string;
+  postId: string;
+  accountId: string;
+  containerId: string;
+  secrets: Array<string | undefined>;
+  timeoutMs?: number;
+  initialDelayMs?: number;
+  maxDelayMs?: number;
+  maxConsecutiveUnknown?: number;
+}
+
+interface PollContainerOutcome {
+  ok: boolean;
+  status?: string;
+  code?: string;
+  error?: string;
+  errorHint?: string;
+  attempts: number;
+  elapsedMs: number;
+}
+
+function getPollDelayOverride(defaultMs: number): number {
+  const raw = Number(process.env.AVATIX_META_POLL_DELAY_MS);
+  if (Number.isFinite(raw) && raw > 0 && raw < defaultMs) return raw;
+  return defaultMs;
+}
+
+function buildMetaMediaErrorHint(provider: 'instagram' | 'threads', code?: string, detail?: string): string {
+  const c = String(code || '').toUpperCase();
+  const d = String(detail || '').toLowerCase();
+  const label = provider === 'instagram' ? 'Instagram' : 'Threads';
+  if (c === 'EXPIRED' || d.includes('expired')) {
+    return 'A URL temporária expirou ou o container venceu antes da publicação. O arquivo original está preservado; clique em "Tentar de novo" para gerar nova URL assinada.';
+  }
+  if (c === 'PROCESSING_TIMEOUT') {
+    return `A ${label} ainda está processando o vídeo além do tempo limite. Aguarde 1 minuto e clique em "Tentar de novo" (nenhum post será duplicado).`;
+  }
+  if (c === 'UNKNOWN') {
+    return `A ${label} retornou status UNKNOWN repetidas vezes ao buscar/processar o vídeo. Verifique se o domínio público HTTPS está acessível sem bloqueio e tente novamente usando o original preservado.`;
+  }
+  if (d.includes('codec') || d.includes('format') || d.includes('aspect') || d.includes('duration') || d.includes('bitrate')) {
+    return 'O vídeo foi recusado por parâmetro técnico (codec, taxa de bits, duração ou proporção). Tente novamente para reprocessamento automático compatível (H.264/yuv420p/AAC).';
+  }
+  if (d.includes('url') || d.includes('fetch') || d.includes('download') || d.includes('unreachable') || d.includes('ssl')) {
+    return `A Meta não conseguiu baixar a mídia pela URL temporária HTTPS. Verifique o domínio público em produção e clique em "Tentar de novo".`;
+  }
+  return `O processamento de vídeo falhou na API oficial da ${label}. O arquivo original permanece seguro; clique em "Tentar de novo" para reenviar apenas esta rede.`;
+}
+
+async function pollContainerUntilReady(opts: PollContainerOptions): Promise<PollContainerOutcome> {
+  const startedAt = Date.now();
+  const timeoutMs = opts.timeoutMs ?? 180_000;
+  const maxDelayMs = getPollDelayOverride(opts.maxDelayMs ?? 10_000);
+  let delayMs = getPollDelayOverride(opts.initialDelayMs ?? 2_000);
+  let activeUrl = opts.url;
+  let attempts = 0;
+  let consecutiveUnknown = 0;
+  let consecutiveFetchErrors = 0;
+
+  while (Date.now() - startedAt < timeoutMs) {
+    attempts += 1;
+    await new Promise((r) => setTimeout(r, delayMs));
+
+    let res: Response;
+    try {
+      res = await fetch(activeUrl, { signal: AbortSignal.timeout(20_000) });
+    } catch (fetchErr) {
+      consecutiveFetchErrors += 1;
+      logMetaDeliveryEvent({
+        stage: 'poll_network_retry',
+        provider: opts.provider,
+        mediaId: opts.mediaId,
+        postId: opts.postId,
+        accountId: opts.accountId,
+        containerId: opts.containerId,
+        attempt: attempts,
+        error: fetchErr instanceof Error ? fetchErr.message : String(fetchErr),
+        elapsedMs: Date.now() - startedAt,
+      });
+      if (consecutiveFetchErrors >= 4) {
+        return {
+          ok: false,
+          code: 'POLL_NETWORK_ERROR',
+          error: sanitizeSecretText(
+            fetchErr instanceof Error ? fetchErr.message : String(fetchErr),
+            opts.secrets,
+          ),
+          errorHint: buildMetaMediaErrorHint(opts.provider, 'POLL_NETWORK_ERROR'),
+          attempts,
+          elapsedMs: Date.now() - startedAt,
+        };
+      }
+      delayMs = Math.min(maxDelayMs, Math.round(delayMs * 1.4));
+      continue;
+    }
+
+    consecutiveFetchErrors = 0;
     const parsed = await parseJsonSafe(res);
+
     if (!res.ok || !parsed.json) {
-      const err = extractApiError(res.status, parsed, secrets);
-      return { ok: false, code: err.code, error: err.message };
-    }
-    const status = String(parsed.json.status_code || parsed.json.status || '').toUpperCase();
-    if (status === 'FINISHED' || status === 'PUBLISHED' || !status) {
-      return { ok: true };
-    }
-    if (status === 'ERROR' || status === 'EXPIRED') {
+      const err = extractApiError(res.status, parsed, opts.secrets);
+      // If a secondary status field isn't supported on this Graph API version, retry with fallbackUrl once
+      if (opts.fallbackUrl && activeUrl !== opts.fallbackUrl && (res.status === 400 || err.code === '100')) {
+        activeUrl = opts.fallbackUrl;
+        continue;
+      }
+      // Retry transient 5xx / rate limit errors during polling
+      if (res.status >= 500 || res.status === 429) {
+        logMetaDeliveryEvent({
+          stage: 'poll_http_retry',
+          provider: opts.provider,
+          mediaId: opts.mediaId,
+          postId: opts.postId,
+          accountId: opts.accountId,
+          containerId: opts.containerId,
+          attempt: attempts,
+          metaCode: err.code,
+          status: res.status,
+          elapsedMs: Date.now() - startedAt,
+        });
+        delayMs = Math.min(maxDelayMs, Math.round(delayMs * 1.5));
+        continue;
+      }
       return {
         ok: false,
-        code: status,
-        error: sanitizeSecretText(
-          String(parsed.json.error_message || `Processamento da mídia falhou (${status}).`),
-          secrets,
-        ),
+        code: err.code,
+        error: err.message,
+        errorHint: buildMetaMediaErrorHint(opts.provider, err.code, err.message),
+        attempts,
+        elapsedMs: Date.now() - startedAt,
       };
     }
+
+    const rawStatusCode = String(parsed.json.status_code || '').trim().toUpperCase();
+    const rawStatus = String(parsed.json.status || '').trim().toUpperCase();
+    const status = rawStatusCode || rawStatus || 'UNKNOWN';
+    const rawErrMsg = String(parsed.json.error_message || '').trim();
+
+    logMetaDeliveryEvent({
+      stage: 'poll_status',
+      provider: opts.provider,
+      mediaId: opts.mediaId,
+      postId: opts.postId,
+      accountId: opts.accountId,
+      containerId: opts.containerId,
+      attempt: attempts,
+      status,
+      elapsedMs: Date.now() - startedAt,
+    });
+
+    if (status === 'FINISHED' || status === 'PUBLISHED') {
+      return {
+        ok: true,
+        status,
+        attempts,
+        elapsedMs: Date.now() - startedAt,
+      };
+    }
+
+    if (status === 'ERROR' || status === 'EXPIRED') {
+      const detail = rawErrMsg || `Processamento da mídia falhou (${status}).`;
+      return {
+        ok: false,
+        status,
+        code: status,
+        error: sanitizeSecretText(detail, opts.secrets),
+        errorHint: buildMetaMediaErrorHint(opts.provider, status, detail),
+        attempts,
+        elapsedMs: Date.now() - startedAt,
+      };
+    }
+
+    // IMPORTANT: Never give up on the first UNKNOWN and never treat empty/UNKNOWN as FINISHED!
+    if (status === 'UNKNOWN') {
+      consecutiveUnknown += 1;
+      const maxUnknown = opts.maxConsecutiveUnknown ?? 8;
+      if (consecutiveUnknown >= maxUnknown) {
+        const detail = rawErrMsg || 'Status UNKNOWN persistente durante o processamento da mídia.';
+        return {
+          ok: false,
+          status: 'UNKNOWN',
+          code: 'UNKNOWN',
+          error: sanitizeSecretText(detail, opts.secrets),
+          errorHint: buildMetaMediaErrorHint(opts.provider, 'UNKNOWN', detail),
+          attempts,
+          elapsedMs: Date.now() - startedAt,
+        };
+      }
+    } else {
+      // IN_PROGRESS or similar active state resets unknown counter
+      consecutiveUnknown = 0;
+    }
+
+    // Progressive backoff: 2s -> 3s -> 4s -> 5.6s -> 8s -> 10s
+    delayMs = Math.min(maxDelayMs, Math.round(delayMs * 1.4));
   }
-  return { ok: true };
+
+  return {
+    ok: false,
+    status: 'TIMEOUT',
+    code: 'PROCESSING_TIMEOUT',
+    error: `Tempo limite esgotado aguardando processamento do vídeo após ${Math.round((Date.now() - startedAt) / 1000)}s.`,
+    errorHint: buildMetaMediaErrorHint(opts.provider, 'PROCESSING_TIMEOUT'),
+    attempts,
+    elapsedMs: Date.now() - startedAt,
+  };
 }
 
 export async function publishToOfficialNetwork(params: {
@@ -1910,8 +2106,11 @@ export async function publishToOfficialNetwork(params: {
   mediaBuffer: Buffer | null;
   caption: string;
   baseUrl?: string;
+  deliveryAsset?: PreparedMetaDeliveryAsset | null;
+  onForceTranscode?: (profile?: 'default' | 'threads_720p') => Promise<PreparedMetaDeliveryAsset | null>;
 }): Promise<PublishNetworkOutput> {
-  const { account, post, media, mediaBuffer, caption, baseUrl } = params;
+  const { account, post, media, mediaBuffer, caption, baseUrl, onForceTranscode } = params;
+  let activeDeliveryAsset = params.deliveryAsset || null;
   const bases = getApiBaseOverrides();
 
   let accessToken = '';
@@ -2462,154 +2661,486 @@ export async function publishToOfficialNetwork(params: {
         };
       }
 
-      const mediaUrl = buildSignedMediaUrl(media, baseUrl);
-      const createBody = new URLSearchParams({
-        access_token: accessToken,
-        ...(finalCaption ? { caption: finalCaption } : {}),
-        ...(media.mediaType === 'video'
-          ? { media_type: 'REELS', video_url: mediaUrl }
-          : { image_url: mediaUrl }),
-      });
+      const runInstagramAttempt = async (
+        attemptNumber: number,
+        allowCover: boolean,
+      ): Promise<
+        | { ok: true; externalPostId: string; publicUrl: string }
+        | {
+            ok: false;
+            retryable: boolean;
+            coverRejected?: boolean;
+            errorCode: string;
+            error: string;
+            errorHint?: string;
+          }
+      > => {
+        const attemptStartMs = Date.now();
+        const mediaUrl = buildSignedMediaUrl(media, baseUrl, 1800);
+        const includeCover =
+          allowCover &&
+          media.mediaType === 'video' &&
+          Boolean(activeDeliveryAsset?.coverPath);
+        const coverUrl = includeCover ? buildSignedCoverUrl(media, baseUrl, 1800) : undefined;
 
-      const createRes = await fetch(`${bases.graphFb}/${encodeURIComponent(igUserId)}/media`, {
-        method: 'POST',
-        body: createBody,
-      });
-      const createParsed = await parseJsonSafe(createRes);
-      const creationId = createParsed.json?.id ? String(createParsed.json.id) : '';
-      if (!createRes.ok || !creationId) {
-        const err = extractApiError(createRes.status, createParsed, secrets);
-        if (err.code === '100' && err.message.includes('node type (User)')) {
-          account.externalId = undefined;
+        const createBody = new URLSearchParams({
+          access_token: accessToken,
+          ...(finalCaption ? { caption: finalCaption } : {}),
+          ...(media.mediaType === 'video'
+            ? {
+                media_type: 'REELS',
+                video_url: mediaUrl,
+                ...(coverUrl ? { cover_url: coverUrl } : {}),
+              }
+            : { image_url: mediaUrl }),
+        });
+
+        const createRes = await fetch(`${bases.graphFb}/${encodeURIComponent(igUserId)}/media`, {
+          method: 'POST',
+          body: createBody,
+          signal: AbortSignal.timeout(30_000),
+        });
+        const createParsed = await parseJsonSafe(createRes);
+        const creationId = createParsed.json?.id ? String(createParsed.json.id) : '';
+
+        if (!createRes.ok || !creationId) {
+          const err = extractApiError(createRes.status, createParsed, secrets);
+          logMetaDeliveryEvent({
+            stage: 'container_create_failed',
+            provider: 'instagram',
+            mediaId: media.id,
+            postId: post.id,
+            accountId: account.id,
+            attempt: attemptNumber,
+            metaCode: err.code,
+            error: err.message,
+            sizeBytes: activeDeliveryAsset?.deliveredSizeBytes,
+            codec: activeDeliveryAsset?.probe?.videoCodec,
+            durationSec: activeDeliveryAsset?.probe?.durationSec,
+            elapsedMs: Date.now() - attemptStartMs,
+          });
+          if (err.code === '100' && err.message.includes('node type (User)')) {
+            account.externalId = undefined;
+            return {
+              ok: false,
+              retryable: false,
+              errorCode: 'INSTAGRAM_BUSINESS_NOT_FOUND',
+              error:
+                'O ID armazenado pertencia ao usuário do Facebook, não à conta Instagram Profissional. Clique em "Reconectar escolhendo Página" para vincular o @ profissional.',
+            };
+          }
+          if (includeCover && err.message.toLowerCase().includes('cover')) {
+            return {
+              ok: false,
+              retryable: true,
+              coverRejected: true,
+              errorCode: err.code,
+              error: err.message,
+            };
+          }
           return {
             ok: false,
-            errorCode: 'INSTAGRAM_BUSINESS_NOT_FOUND',
-            error:
-              'O ID armazenado pertencia ao usuário do Facebook, não à conta Instagram Profissional. Clique em "Reconectar escolhendo Página" para vincular o @ profissional.',
+            retryable: false,
+            errorCode: err.code,
+            error: `Instagram container falhou (${err.code}): ${err.message}`,
+            errorHint: buildMetaMediaErrorHint('instagram', err.code, err.message),
           };
         }
+
+        logMetaDeliveryEvent({
+          stage: 'container_created',
+          provider: 'instagram',
+          mediaId: media.id,
+          postId: post.id,
+          accountId: account.id,
+          containerId: creationId,
+          attempt: attemptNumber,
+          hasCover: includeCover,
+          sizeBytes: activeDeliveryAsset?.deliveredSizeBytes,
+          codec: activeDeliveryAsset?.probe?.videoCodec,
+          pixFmt: activeDeliveryAsset?.probe?.pixFmt,
+          audioCodec: activeDeliveryAsset?.probe?.audioCodec,
+          durationSec: activeDeliveryAsset?.probe?.durationSec,
+          hasFaststart: activeDeliveryAsset?.probe?.hasFaststart,
+          action: activeDeliveryAsset?.action,
+        });
+
+        if (media.mediaType === 'video') {
+          const poll = await pollContainerUntilReady({
+            url: `${bases.graphFb}/${encodeURIComponent(creationId)}?fields=status_code,status&access_token=${encodeURIComponent(accessToken)}`,
+            fallbackUrl: `${bases.graphFb}/${encodeURIComponent(creationId)}?fields=status_code&access_token=${encodeURIComponent(accessToken)}`,
+            provider: 'instagram',
+            mediaId: media.id,
+            postId: post.id,
+            accountId: account.id,
+            containerId: creationId,
+            secrets,
+            timeoutMs: 180_000,
+          });
+          if (!poll.ok) {
+            const isRetryable = poll.code === 'ERROR' || poll.code === 'EXPIRED' || poll.code === 'UNKNOWN';
+            return {
+              ok: false,
+              retryable: isRetryable,
+              errorCode: poll.code || 'PROCESSING_FAILED',
+              error: `Instagram mídia: ${poll.error}`,
+              errorHint: poll.errorHint,
+            };
+          }
+        }
+
+        const pubRes = await fetch(`${bases.graphFb}/${encodeURIComponent(igUserId)}/media_publish`, {
+          method: 'POST',
+          body: new URLSearchParams({ creation_id: creationId, access_token: accessToken }),
+          signal: AbortSignal.timeout(30_000),
+        });
+        const pubParsed = await parseJsonSafe(pubRes);
+        const publishedId = pubParsed.json?.id ? String(pubParsed.json.id) : '';
+        if (!pubRes.ok || !publishedId) {
+          const err = extractApiError(pubRes.status, pubParsed, secrets);
+          const isExpiredPublish =
+            err.message.toLowerCase().includes('expired') ||
+            err.message.toLowerCase().includes('media not ready') ||
+            err.code === '9007';
+          return {
+            ok: false,
+            retryable: isExpiredPublish,
+            errorCode: err.code,
+            error: `Instagram media_publish falhou (${err.code}): ${err.message}`,
+            errorHint: buildMetaMediaErrorHint('instagram', err.code, err.message),
+          };
+        }
+
+        let permalink = '';
+        try {
+          const permRes = await fetch(
+            `${bases.graphFb}/${encodeURIComponent(publishedId)}?fields=permalink&access_token=${encodeURIComponent(accessToken)}`,
+            { signal: AbortSignal.timeout(15_000) },
+          );
+          const permParsed = await parseJsonSafe(permRes);
+          if (permRes.ok && permParsed.json?.permalink) {
+            permalink = String(permParsed.json.permalink);
+          }
+        } catch {
+          // ignore optional permalink lookup failure
+        }
+
+        logMetaDeliveryEvent({
+          stage: 'published',
+          provider: 'instagram',
+          mediaId: media.id,
+          postId: post.id,
+          accountId: account.id,
+          containerId: creationId,
+          publishedId,
+          attempt: attemptNumber,
+          sizeBytes: activeDeliveryAsset?.deliveredSizeBytes,
+          codec: activeDeliveryAsset?.probe?.videoCodec,
+          durationSec: activeDeliveryAsset?.probe?.durationSec,
+          elapsedMs: Date.now() - attemptStartMs,
+        });
+
+        const cleanHandle = account.handle.replace(/^@/, '') || 'instagram';
         return {
-          ok: false,
-          errorCode: err.code,
-          error: `Instagram container falhou (${err.code}): ${err.message}`,
+          ok: true,
+          externalPostId: publishedId,
+          publicUrl: permalink || `https://www.instagram.com/${cleanHandle}/`,
+        };
+      };
+
+      let allowCover = true;
+      let igAttempt = await runInstagramAttempt(1, allowCover);
+      if (!igAttempt.ok && igAttempt.coverRejected) {
+        allowCover = false;
+        igAttempt = await runInstagramAttempt(2, false);
+      } else if (!igAttempt.ok && igAttempt.retryable) {
+        // Recreate container ONCE on ERROR/EXPIRED/UNKNOWN with fresh signed URL (and transcode if not transcoded yet!)
+        if (
+          media.mediaType === 'video' &&
+          igAttempt.errorCode !== 'EXPIRED' &&
+          activeDeliveryAsset?.action !== 'transcode' &&
+          onForceTranscode
+        ) {
+          try {
+            const transcoded = await onForceTranscode();
+            if (transcoded) activeDeliveryAsset = transcoded;
+          } catch (tcErr) {
+            logMetaDeliveryEvent({
+              stage: 'force_transcode_failed',
+              provider: 'instagram',
+              mediaId: media.id,
+              postId: post.id,
+              error: tcErr instanceof Error ? tcErr.message : String(tcErr),
+            });
+          }
+        }
+        igAttempt = await runInstagramAttempt(2, false);
+      }
+
+      if (igAttempt.ok) {
+        return {
+          ok: true,
+          externalPostId: igAttempt.externalPostId,
+          publicUrl: igAttempt.publicUrl,
+          ...(activeDeliveryAsset?.transcodeNotice ? { transcodeNotice: activeDeliveryAsset.transcodeNotice } : {}),
         };
       }
-
-      if (media.mediaType === 'video') {
-        const poll = await pollContainerUntilReady(
-          `${bases.graphFb}/${encodeURIComponent(creationId)}?fields=status_code&access_token=${encodeURIComponent(accessToken)}`,
-          secrets,
-        );
-        if (!poll.ok) {
-          return { ok: false, errorCode: poll.code, error: `Instagram mídia: ${poll.error}` };
-        }
-      }
-
-      const pubRes = await fetch(`${bases.graphFb}/${encodeURIComponent(igUserId)}/media_publish`, {
-        method: 'POST',
-        body: new URLSearchParams({ creation_id: creationId, access_token: accessToken }),
-      });
-      const pubParsed = await parseJsonSafe(pubRes);
-      const publishedId = pubParsed.json?.id ? String(pubParsed.json.id) : '';
-      if (!pubRes.ok || !publishedId) {
-        const err = extractApiError(pubRes.status, pubParsed, secrets);
-        return {
-          ok: false,
-          errorCode: err.code,
-          error: `Instagram media_publish falhou (${err.code}): ${err.message}`,
-        };
-      }
-
-      let permalink = '';
-      try {
-        const permRes = await fetch(
-          `${bases.graphFb}/${encodeURIComponent(publishedId)}?fields=permalink&access_token=${encodeURIComponent(accessToken)}`,
-        );
-        const permParsed = await parseJsonSafe(permRes);
-        if (permRes.ok && permParsed.json?.permalink) {
-          permalink = String(permParsed.json.permalink);
-        }
-      } catch {
-        // ignore optional permalink lookup failure
-      }
-
-      const cleanHandle = account.handle.replace(/^@/, '') || 'instagram';
       return {
-        ok: true,
-        externalPostId: publishedId,
-        publicUrl: permalink || `https://www.instagram.com/${cleanHandle}/`,
+        ok: false,
+        errorCode: igAttempt.errorCode,
+        error: igAttempt.error,
+        errorHint: igAttempt.errorHint,
+        ...(activeDeliveryAsset?.transcodeNotice ? { transcodeNotice: activeDeliveryAsset.transcodeNotice } : {}),
       };
     }
 
-    // 5. Threads API (Container -> Publish via HTTPS signed media URL)
+    // 5. Threads API (Container -> Progressive Status Polling -> Publish via HTTPS signed media URL + auto 720p Main@3.1 fallback)
     if (account.provider === 'threads') {
       const threadsUserId = account.externalId || 'me';
-      const mediaUrl = buildSignedMediaUrl(media, baseUrl);
-      const createParams = new URLSearchParams({
-        media_type: media.mediaType === 'video' ? 'VIDEO' : 'IMAGE',
-        ...(media.mediaType === 'video' ? { video_url: mediaUrl } : { image_url: mediaUrl }),
-        ...(finalCaption ? { text: finalCaption.slice(0, 500) } : {}),
-        ...(post.aiGenerated ? { is_made_with_ai: 'true' } : {}),
-        access_token: accessToken,
-      });
+      let threadsAsset = activeDeliveryAsset;
+      let triedThreads720p = threadsAsset?.profile === 'threads_720p';
+      let includeAiDisclosureFlag = Boolean(post.aiGenerated);
 
-      const createRes = await fetch(`${bases.threads}/${encodeURIComponent(threadsUserId)}/threads`, {
-        method: 'POST',
-        body: createParams,
-      });
-      const createParsed = await parseJsonSafe(createRes);
-      const containerId = createParsed.json?.id ? String(createParsed.json.id) : '';
-      if (!createRes.ok || !containerId) {
-        const err = extractApiError(createRes.status, createParsed, secrets);
-        return {
-          ok: false,
-          errorCode: err.code,
-          error: `Threads container falhou (${err.code}): ${err.message}`,
-        };
-      }
+      const runThreadsAttempt = async (
+        attemptNumber: number,
+        useVariant: 'original' | 'threads_720p',
+        sendAiFlag: boolean,
+      ): Promise<
+        | { ok: true; externalPostId: string; publicUrl: string }
+        | {
+            ok: false;
+            retryable: boolean;
+            aiFlagRejected?: boolean;
+            errorCode: string;
+            error: string;
+            errorHint?: string;
+          }
+      > => {
+        const attemptStartMs = Date.now();
+        const mediaUrl = buildSignedMediaUrl(media, baseUrl, 1800, useVariant);
+        const createParams = new URLSearchParams({
+          media_type: media.mediaType === 'video' ? 'VIDEO' : 'IMAGE',
+          ...(media.mediaType === 'video' ? { video_url: mediaUrl } : { image_url: mediaUrl }),
+          ...(finalCaption ? { text: finalCaption.slice(0, 500) } : {}),
+          ...(sendAiFlag ? { is_made_with_ai: 'true' } : {}),
+          access_token: accessToken,
+        });
 
-      const poll = await pollContainerUntilReady(
-        `${bases.threads}/${encodeURIComponent(containerId)}?fields=status,error_message&access_token=${encodeURIComponent(accessToken)}`,
-        secrets,
-        5,
-      );
-      if (!poll.ok) {
-        return { ok: false, errorCode: poll.code, error: `Threads processamento falhou: ${poll.error}` };
-      }
-
-      const pubRes = await fetch(`${bases.threads}/${encodeURIComponent(threadsUserId)}/threads_publish`, {
-        method: 'POST',
-        body: new URLSearchParams({ creation_id: containerId, access_token: accessToken }),
-      });
-      const pubParsed = await parseJsonSafe(pubRes);
-      const publishedId = pubParsed.json?.id ? String(pubParsed.json.id) : '';
-      if (!pubRes.ok || !publishedId) {
-        const err = extractApiError(pubRes.status, pubParsed, secrets);
-        return {
-          ok: false,
-          errorCode: err.code,
-          error: `Threads publish falhou (${err.code}): ${err.message}`,
-        };
-      }
-
-      let permalink = '';
-      try {
-        const permRes = await fetch(
-          `${bases.threads}/${encodeURIComponent(publishedId)}?fields=permalink&access_token=${encodeURIComponent(accessToken)}`,
-        );
-        const permParsed = await parseJsonSafe(permRes);
-        if (permRes.ok && permParsed.json?.permalink) {
-          permalink = String(permParsed.json.permalink);
+        const createRes = await fetch(`${bases.threads}/${encodeURIComponent(threadsUserId)}/threads`, {
+          method: 'POST',
+          body: createParams,
+          signal: AbortSignal.timeout(30_000),
+        });
+        const createParsed = await parseJsonSafe(createRes);
+        const containerId = createParsed.json?.id ? String(createParsed.json.id) : '';
+        if (!createRes.ok || !containerId) {
+          const err = extractApiError(createRes.status, createParsed, secrets);
+          logMetaDeliveryEvent({
+            stage: 'container_create_failed',
+            provider: 'threads',
+            mediaId: media.id,
+            postId: post.id,
+            accountId: account.id,
+            attempt: attemptNumber,
+            variant: useVariant,
+            metaCode: err.code,
+            error: err.message,
+            sizeBytes: threadsAsset?.deliveredSizeBytes,
+            codec: threadsAsset?.probe?.videoCodec,
+            videoProfile: threadsAsset?.probe?.profile,
+            durationSec: threadsAsset?.probe?.durationSec,
+            elapsedMs: Date.now() - attemptStartMs,
+          });
+          if (sendAiFlag && err.message.toLowerCase().includes('is_made_with_ai')) {
+            return {
+              ok: false,
+              retryable: true,
+              aiFlagRejected: true,
+              errorCode: err.code,
+              error: err.message,
+            };
+          }
+          return {
+            ok: false,
+            retryable: false,
+            errorCode: err.code,
+            error: `Threads container falhou (${err.code}): ${err.message}`,
+            errorHint: buildMetaMediaErrorHint('threads', err.code, err.message),
+          };
         }
-      } catch {
-        // ignore
+
+        logMetaDeliveryEvent({
+          stage: 'container_created',
+          provider: 'threads',
+          mediaId: media.id,
+          postId: post.id,
+          accountId: account.id,
+          containerId,
+          attempt: attemptNumber,
+          variant: useVariant,
+          sizeBytes: threadsAsset?.deliveredSizeBytes,
+          codec: threadsAsset?.probe?.videoCodec,
+          videoProfile: threadsAsset?.probe?.profile,
+          videoLevel: threadsAsset?.probe?.level,
+          pixFmt: threadsAsset?.probe?.pixFmt,
+          audioCodec: threadsAsset?.probe?.audioCodec,
+          audioSampleRate: threadsAsset?.probe?.audioSampleRate,
+          width: threadsAsset?.probe?.width,
+          height: threadsAsset?.probe?.height,
+          durationSec: threadsAsset?.probe?.durationSec,
+          hasFaststart: threadsAsset?.probe?.hasFaststart,
+          action: threadsAsset?.action,
+        });
+
+        const poll = await pollContainerUntilReady({
+          url: `${bases.threads}/${encodeURIComponent(containerId)}?fields=status,error_message&access_token=${encodeURIComponent(accessToken)}`,
+          fallbackUrl: `${bases.threads}/${encodeURIComponent(containerId)}?fields=status&access_token=${encodeURIComponent(accessToken)}`,
+          provider: 'threads',
+          mediaId: media.id,
+          postId: post.id,
+          accountId: account.id,
+          containerId,
+          secrets,
+          timeoutMs: 240_000,
+          maxConsecutiveUnknown: 10,
+        });
+        if (!poll.ok) {
+          const isRetryable = poll.code === 'ERROR' || poll.code === 'EXPIRED' || poll.code === 'UNKNOWN';
+          return {
+            ok: false,
+            retryable: isRetryable,
+            errorCode: poll.code || 'PROCESSING_FAILED',
+            error: `Threads processamento falhou: ${poll.error}`,
+            errorHint: poll.errorHint,
+          };
+        }
+
+        const pubRes = await fetch(`${bases.threads}/${encodeURIComponent(threadsUserId)}/threads_publish`, {
+          method: 'POST',
+          body: new URLSearchParams({ creation_id: containerId, access_token: accessToken }),
+          signal: AbortSignal.timeout(30_000),
+        });
+        const pubParsed = await parseJsonSafe(pubRes);
+        const publishedId = pubParsed.json?.id ? String(pubParsed.json.id) : '';
+        if (!pubRes.ok || !publishedId) {
+          const err = extractApiError(pubRes.status, pubParsed, secrets);
+          const isExpiredPublish =
+            err.message.toLowerCase().includes('expired') ||
+            err.message.toLowerCase().includes('not ready');
+          return {
+            ok: false,
+            retryable: isExpiredPublish,
+            errorCode: err.code,
+            error: `Threads publish falhou (${err.code}): ${err.message}`,
+            errorHint: buildMetaMediaErrorHint('threads', err.code, err.message),
+          };
+        }
+
+        let permalink = '';
+        try {
+          const permRes = await fetch(
+            `${bases.threads}/${encodeURIComponent(publishedId)}?fields=permalink&access_token=${encodeURIComponent(accessToken)}`,
+            { signal: AbortSignal.timeout(15_000) },
+          );
+          const permParsed = await parseJsonSafe(permRes);
+          if (permRes.ok && permParsed.json?.permalink) {
+            permalink = String(permParsed.json.permalink);
+          }
+        } catch {
+          // ignore
+        }
+
+        logMetaDeliveryEvent({
+          stage: 'published',
+          provider: 'threads',
+          mediaId: media.id,
+          postId: post.id,
+          accountId: account.id,
+          containerId,
+          publishedId,
+          attempt: attemptNumber,
+          variant: useVariant,
+          sizeBytes: threadsAsset?.deliveredSizeBytes,
+          codec: threadsAsset?.probe?.videoCodec,
+          videoProfile: threadsAsset?.probe?.profile,
+          durationSec: threadsAsset?.probe?.durationSec,
+          elapsedMs: Date.now() - attemptStartMs,
+        });
+
+        const cleanHandle = account.handle.replace(/^@/, '') || 'threads';
+        return {
+          ok: true,
+          externalPostId: publishedId,
+          publicUrl: permalink || `https://www.threads.net/@${cleanHandle}/post/${publishedId}`,
+        };
+      };
+
+      let activeVariant: 'original' | 'threads_720p' = triedThreads720p ? 'threads_720p' : 'original';
+      let thAttempt = await runThreadsAttempt(1, activeVariant, includeAiDisclosureFlag);
+
+      if (!thAttempt.ok && thAttempt.aiFlagRejected) {
+        includeAiDisclosureFlag = false;
+        logMetaDeliveryEvent({
+          stage: 'threads_ai_flag_fallback',
+          provider: 'threads',
+          mediaId: media.id,
+          postId: post.id,
+          accountId: account.id,
+        });
+        thAttempt = await runThreadsAttempt(2, activeVariant, false);
+      } else if (!thAttempt.ok && thAttempt.retryable) {
+        // Automatic 720p Main@3.1 faststart fallback on Threads ERROR/UNKNOWN without touching Instagram/others!
+        if (
+          media.mediaType === 'video' &&
+          thAttempt.errorCode !== 'EXPIRED' &&
+          !triedThreads720p &&
+          onForceTranscode
+        ) {
+          try {
+            const transcoded720p = await onForceTranscode('threads_720p');
+            if (transcoded720p) {
+              threadsAsset = transcoded720p;
+              triedThreads720p = true;
+              activeVariant = 'threads_720p';
+            }
+          } catch (tcErr) {
+            logMetaDeliveryEvent({
+              stage: 'force_transcode_720p_failed',
+              provider: 'threads',
+              mediaId: media.id,
+              postId: post.id,
+              error: tcErr instanceof Error ? tcErr.message : String(tcErr),
+            });
+          }
+        }
+        thAttempt = await runThreadsAttempt(2, activeVariant, includeAiDisclosureFlag);
       }
 
-      const cleanHandle = account.handle.replace(/^@/, '') || 'threads';
+      if (thAttempt.ok) {
+        const notice = [
+          threadsAsset?.transcodeNotice,
+          post.aiGenerated && !includeAiDisclosureFlag
+            ? 'Publicado sem flag is_made_with_ai (parâmetro não aceito nesta versão da API do Threads).'
+            : undefined,
+        ]
+          .filter(Boolean)
+          .join(' ') || undefined;
+        return {
+          ok: true,
+          externalPostId: thAttempt.externalPostId,
+          publicUrl: thAttempt.publicUrl,
+          ...(notice ? { transcodeNotice: notice } : {}),
+        };
+      }
+      const extraHint = triedThreads720p
+        ? ' Já foi tentado o reprocessamento automático 720p (H.264 Main@3.1, yuv420p, AAC 48kHz, faststart). O arquivo original permanece seguro para nova tentativa só no Threads.'
+        : '';
       return {
-        ok: true,
-        externalPostId: publishedId,
-        publicUrl: permalink || `https://www.threads.net/@${cleanHandle}/post/${publishedId}`,
+        ok: false,
+        errorCode: thAttempt.errorCode,
+        error: thAttempt.error,
+        errorHint: `${thAttempt.errorHint || ''}${extraHint}`.trim() || undefined,
+        ...(threadsAsset?.transcodeNotice ? { transcodeNotice: threadsAsset.transcodeNotice } : {}),
       };
     }
 
