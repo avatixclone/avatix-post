@@ -7,6 +7,7 @@ import {
   type SocialProvider,
 } from '../src/types.ts';
 import { decryptBuffer, decryptString, encryptString } from './crypto.ts';
+import { recordFirestoreMetric } from './firestoreRest.ts';
 import { loadEncryptedMediaFromCloud } from './firestoreSync.ts';
 import {
   deletePreparedDeliveryAsset,
@@ -20,6 +21,7 @@ import {
   APP_TIMEZONE,
   MEDIA_DIR,
   addAuditLog,
+  addSystemAlert,
   getDb,
   resolveRuntimeBaseUrl,
   safeResolveInside,
@@ -30,8 +32,454 @@ import {
 } from './store.ts';
 
 const RETRY_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000];
+const DEFAULT_MAX_RETRIES = 3;
 const SCHEDULER_INTERVAL_MS = 15_000;
 const inFlightPostIds = new Set<string>();
+
+/**
+ * Single source of truth for whether a post is due/waiting right now.
+ * Used identically by runSchedulerTick, getSchedulerStatusSnapshot, and UI counters
+ * so Admin, cycle logs, and Queue always display the exact same number.
+ */
+export function isPostDueNow(post: StoredPost, now = Date.now()): boolean {
+  if (post.deadLetter || post.blockedByPermission) return false;
+  if (post.status === 'publishing') {
+    const updatedMs = Date.parse(post.updatedAt || '');
+    return Number.isNaN(updatedMs) || now - updatedMs > 120_000;
+  }
+  if (post.status === 'scheduled') {
+    const schedMs = new Date(post.scheduledAt).getTime();
+    return !Number.isNaN(schedMs) && schedMs <= now && post.accountIds.length > 0;
+  }
+  const maxRetries = Math.max(1, post.maxRetries || DEFAULT_MAX_RETRIES);
+  if (
+    (post.status === 'failed' || post.status === 'partial') &&
+    post.nextRetryAt &&
+    post.retryCount < maxRetries &&
+    !post.simulateError
+  ) {
+    const retryMs = new Date(post.nextRetryAt).getTime();
+    return !Number.isNaN(retryMs) && retryMs <= now;
+  }
+  return false;
+}
+
+export function isEmailAlertConfigured(): boolean {
+  return Boolean(process.env.RESEND_API_KEY?.trim() || process.env.ALERT_WEBHOOK_URL?.trim());
+}
+
+export function getSaoPauloDateAndHour(date = new Date()): { dateKey: string; hour: number; minute: number } {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: APP_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const y = parts.find((p) => p.type === 'year')?.value ?? '2026';
+  const m = parts.find((p) => p.type === 'month')?.value ?? '01';
+  const d = parts.find((p) => p.type === 'day')?.value ?? '01';
+  const hour = Number(parts.find((p) => p.type === 'hour')?.value ?? '0');
+  const minute = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
+  return { dateKey: `${y}-${m}-${d}`, hour: hour === 24 ? 0 : hour, minute };
+}
+
+export function validateAccountPublishReadiness(account: StoredAccount): {
+  ok: boolean;
+  code?: string;
+  reason?: string;
+} {
+  const meta = PROVIDER_META[account.provider];
+  if (account.status === 'revoked') {
+    return {
+      ok: false,
+      code: 'ACCOUNT_REVOKED',
+      reason: `A conta ${account.displayName} (${account.handle}) foi revogada/desconectada. Clique em "Revincular" em Contas.`,
+    };
+  }
+  if (account.status === 'expired') {
+    return {
+      ok: false,
+      code: 'TOKEN_EXPIRED',
+      reason: `A autorização da conta ${account.displayName} (${account.handle}) expirou (erro 190). Clique em "Revincular" em Contas.`,
+    };
+  }
+
+  // Demo accounts only need active/expiring_soon status
+  if (account.mode !== 'oauth') {
+    return { ok: true };
+  }
+
+  if (account.provider === 'facebook' || account.provider === 'instagram') {
+    const diagCode = account.metaDiagnostic?.diagnosisCode;
+    if (
+      diagCode &&
+      [
+        'TOKEN_EXPIRED',
+        'MISSING_PAGES_MANAGE_POSTS',
+        'MISSING_IG_PUBLISH_PERMISSION',
+        'NONE_AUTHORIZED',
+        'PAGE_WITHOUT_INSTAGRAM',
+        'DEV_MODE_OR_APP_REVIEW',
+      ].includes(diagCode)
+    ) {
+      return {
+        ok: false,
+        code: diagCode,
+        reason:
+          account.metaDiagnostic?.diagnosisSummary ||
+          `Permissão Meta ausente ou revogada em ${meta.shortName} (${account.handle}). Clique em "Revincular" em Contas e mantenha a Página/conta marcada.`,
+      };
+    }
+
+    const perms = Array.isArray(account.metaPermissions)
+      ? account.metaPermissions.map((p) => String(p).trim().toLowerCase())
+      : [];
+    if (perms.length > 0) {
+      if (account.provider === 'facebook' && !perms.includes('pages_manage_posts')) {
+        return {
+          ok: false,
+          code: 'MISSING_PAGES_MANAGE_POSTS',
+          reason: `Permissão "pages_manage_posts" ausente na Página ${account.displayName} (${account.handle}). Clique em "Revincular" em Contas e autorize a Página.`,
+        };
+      }
+      if (account.provider === 'instagram' && !perms.includes('instagram_content_publish')) {
+        return {
+          ok: false,
+          code: 'MISSING_IG_PUBLISH_PERMISSION',
+          reason: `Permissão "instagram_content_publish" ausente em ${account.handle} (erro 10). Clique em "Revincular" em Contas e autorize o Instagram profissional.`,
+        };
+      }
+    }
+
+    const errText = String(account.profileFetchError || '').toLowerCase();
+    if (
+      errText.includes('(#10)') ||
+      errText.includes('erro 10') ||
+      errText.includes('(#190)') ||
+      errText.includes('erro 190') ||
+      errText.includes('session has expired') ||
+      errText.includes('error validating access token')
+    ) {
+      return {
+        ok: false,
+        code: errText.includes('10') ? 'MISSING_IG_PUBLISH_PERMISSION' : 'TOKEN_EXPIRED',
+        reason: `A Meta bloqueou o acesso a ${account.displayName} (${account.handle}): ${account.profileFetchError}. Clique em "Revincular" em Contas.`,
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
+async function sendPermissionAlertEmailIfConfigured(params: {
+  toEmail: string;
+  subject: string;
+  text: string;
+}): Promise<boolean> {
+  const resendKey = process.env.RESEND_API_KEY?.trim();
+  const webhookUrl = process.env.ALERT_WEBHOOK_URL?.trim();
+  const fromEmail = process.env.ALERT_FROM_EMAIL?.trim() || 'Avatix Post <alertas@avatix.com.br>';
+
+  if (resendKey && params.toEmail) {
+    try {
+      const resp = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${resendKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: fromEmail,
+          to: [params.toEmail],
+          subject: params.subject,
+          text: params.text,
+        }),
+      });
+      if (resp.ok) return true;
+    } catch {
+      // fall through
+    }
+  }
+
+  if (webhookUrl) {
+    try {
+      const resp = await fetch(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'avatix_post_permission_alert',
+          to: params.toEmail,
+          subject: params.subject,
+          text: params.text,
+          sentAt: new Date().toISOString(),
+        }),
+      });
+      if (resp.ok) return true;
+    } catch {
+      // ignore
+    }
+  }
+
+  return false;
+}
+
+function normalizeHandleKey(handle?: string): string {
+  return String(handle || '').trim().replace(/^@+/, '').toLowerCase();
+}
+
+/**
+ * When a user relinks an account via OAuth (even if Meta returns a new account card ID),
+ * update `accountId` on future/failed/partial/draft posts sharing the same provider +
+ * handle/externalId/pageId WITHOUT duplicating posts or already-published results.
+ */
+export function relinkAccountOnPosts(
+  userId: string,
+  account: StoredAccount,
+  explicitOldAccountIds?: string[],
+): { relinkedPostsCount: number; updatedPostIds: string[] } {
+  const db = getDb();
+  const userAccounts = db.accounts.filter((a) => a.userId === userId);
+  const accountById = new Map(userAccounts.map((a) => [a.id, a]));
+  const explicitSet = new Set((explicitOldAccountIds || []).filter((id) => id && id !== account.id));
+  const targetHandle = normalizeHandleKey(account.handle);
+  const targetExt = String(account.externalId || '').trim();
+  const targetPageId = String(account.pageId || '').trim();
+  const targetIgId = String(account.igUserId || '').trim();
+
+  const matchesAccountIdentity = (candidateId: string): boolean => {
+    if (candidateId === account.id) return false;
+    if (explicitSet.has(candidateId)) return true;
+    const oldAcc = accountById.get(candidateId);
+    if (!oldAcc || oldAcc.provider !== account.provider) return false;
+    if (targetExt && oldAcc.externalId && oldAcc.externalId === targetExt) return true;
+    if (targetPageId && oldAcc.pageId && oldAcc.pageId === targetPageId) return true;
+    if (targetIgId && oldAcc.igUserId && oldAcc.igUserId === targetIgId) return true;
+    const oldHandle = normalizeHandleKey(oldAcc.handle);
+    return Boolean(targetHandle && oldHandle && oldHandle === targetHandle);
+  };
+
+  const updatedPostIds: string[] = [];
+  const nowIso = new Date().toISOString();
+
+  for (const post of db.posts) {
+    if (post.userId !== userId || post.status === 'published') continue;
+
+    let changed = false;
+    const newAccountIds: string[] = [];
+    const replacedOldIds = new Set<string>();
+
+    for (const id of post.accountIds || []) {
+      if (matchesAccountIdentity(id)) {
+        replacedOldIds.add(id);
+        if (!newAccountIds.includes(account.id)) newAccountIds.push(account.id);
+        changed = true;
+      } else if (!newAccountIds.includes(id)) {
+        newAccountIds.push(id);
+      }
+    }
+
+    const hadBlockedForThisAccount =
+      (post.blockedByPermission && newAccountIds.includes(account.id)) ||
+      (post.results || []).some(
+        (r) => r.accountId === account.id && r.status === 'failed' && r.errorCode === 'META_PERMISSION_BLOCKED',
+      );
+
+    if (!changed && !hadBlockedForThisAccount) continue;
+
+    post.accountIds = newAccountIds;
+
+    // Preserve ALL already-published results untouched (idempotency),
+    // drop only failed/blocked rows belonging to the replaced old IDs or this relinked account.
+    if (Array.isArray(post.results) && post.results.length > 0) {
+      const cleanedResults: PostResult[] = [];
+      for (const r of post.results) {
+        if (r.status === 'published') {
+          cleanedResults.push(r);
+          continue;
+        }
+        if (replacedOldIds.has(r.accountId)) continue;
+        if (r.accountId === account.id && r.status === 'failed' && r.errorCode === 'META_PERMISSION_BLOCKED') {
+          continue;
+        }
+        cleanedResults.push(r);
+      }
+      post.results = cleanedResults;
+    }
+
+    // Re-check if all remaining accounts on this post are now ready
+    const stillBlocked = post.accountIds.some((id) => {
+      const acc = db.accounts.find((a) => a.id === id && a.userId === userId);
+      return acc ? !validateAccountPublishReadiness(acc).ok : false;
+    });
+    if (!stillBlocked) {
+      post.blockedByPermission = false;
+      if (post.status === 'failed' && post.deadLetter) {
+        post.deadLetter = false;
+        post.retryCount = 0;
+        post.lastError = undefined;
+      }
+    }
+    post.updatedAt = nowIso;
+    updatedPostIds.push(post.id);
+  }
+
+  if (updatedPostIds.length > 0) {
+    addAuditLog(
+      'account_relinked_posts',
+      `Conta ${account.displayName} (${account.handle}) revinculada: ${updatedPostIds.length} post(s) futuro(s)/falho(s) atualizado(s) sem duplicar.`,
+      userId,
+    );
+  }
+
+  return { relinkedPostsCount: updatedPostIds.length, updatedPostIds };
+}
+
+export async function runDailyPermissionAlertCheck(force = false): Promise<{
+  skipped: boolean;
+  dateKey: string;
+  checkedCount: number;
+  blockedPostsCount: number;
+  alertsCreated: number;
+  emailsSent: number;
+}> {
+  const db = getDb();
+  const { dateKey, hour, minute } = getSaoPauloDateAndHour(new Date());
+  const isPast0730 = hour > 7 || (hour === 7 && minute >= 30);
+
+  if (!force && (!isPast0730 || db.lastDailyAlertDateKey === dateKey)) {
+    return {
+      skipped: true,
+      dateKey,
+      checkedCount: 0,
+      blockedPostsCount: 0,
+      alertsCreated: 0,
+      emailsSent: 0,
+    };
+  }
+
+  const todaysPosts = db.posts.filter((p) => {
+    if (p.status === 'published' || p.status === 'draft') return false;
+    const postDateKey = getSaoPauloDateAndHour(new Date(p.scheduledAt)).dateKey;
+    return postDateKey === dateKey;
+  });
+
+  let blockedPostsCount = 0;
+  let alertsCreated = 0;
+  let emailsSent = 0;
+  const alertsByUser = new Map<string, string[]>();
+
+  for (const post of todaysPosts) {
+    const blockedReasons: string[] = [];
+    for (const accId of post.accountIds || []) {
+      const acc = db.accounts.find((a) => a.id === accId && a.userId === post.userId);
+      if (!acc) {
+        blockedReasons.push(`Conta removida (${accId})`);
+        continue;
+      }
+      const readiness = validateAccountPublishReadiness(acc);
+      if (!readiness.ok) {
+        blockedReasons.push(`${PROVIDER_META[acc.provider].shortName} ${acc.handle}: ${readiness.reason}`);
+      }
+    }
+
+    if (blockedReasons.length > 0) {
+      blockedPostsCount += 1;
+      const allBlocked = blockedReasons.length >= (post.accountIds?.length || 0);
+      if (allBlocked && post.status === 'scheduled') {
+        post.blockedByPermission = true;
+        post.lastError = `Bloqueado na checagem das 07:30: ${blockedReasons[0]}`.slice(0, 480);
+        post.updatedAt = new Date().toISOString();
+      }
+      const alreadyAlerted = (db.systemAlerts || []).some(
+        (a) =>
+          a.type === 'daily_0730_check' &&
+          a.postId === post.id &&
+          !a.dismissedAt &&
+          getSaoPauloDateAndHour(new Date(a.createdAt)).dateKey === dateKey,
+      );
+      if (!alreadyAlerted) {
+        const msg = `Post agendado para hoje (${dateKey}) está bloqueado por permissão/token: ${blockedReasons.join(' | ')}`;
+        addSystemAlert({
+          userId: post.userId,
+          type: 'daily_0730_check',
+          severity: 'critical',
+          title: 'Post de hoje bloqueado por permissão Meta',
+          message: msg.slice(0, 480),
+          postId: post.id,
+        });
+        alertsCreated += 1;
+      }
+      const list = alertsByUser.get(post.userId) || [];
+      list.push(`• Post ${post.id}: ${blockedReasons.join(' / ')}`);
+      alertsByUser.set(post.userId, list);
+    }
+  }
+
+  for (const [userId, lines] of alertsByUser.entries()) {
+    const user = db.users.find((u) => u.id === userId);
+    if (!user?.email) continue;
+    const sent = await sendPermissionAlertEmailIfConfigured({
+      toEmail: user.email,
+      subject: `[Avatix Post] Alerta 07:30 — ${lines.length} post(s) bloqueado(s) hoje`,
+      text: `Olá ${user.name},\n\nA verificação diária das 07:30 (${APP_TIMEZONE}) encontrou ${lines.length} post(s) agendado(s) para hoje (${dateKey}) com conta bloqueada ou sem permissão:\n\n${lines.join('\n')}\n\nAbra o painel em Contas e clique em "Revincular" para liberar a publicação sem duplicar posts.\n`,
+    });
+    if (sent) emailsSent += 1;
+  }
+
+  db.lastDailyAlertDateKey = dateKey;
+  db.lastDailyAlertRunAt = new Date().toISOString();
+  if (blockedPostsCount > 0 || force) {
+    addAuditLog(
+      'daily_0730_permission_check',
+      `Checagem 07:30 (${dateKey}): ${todaysPosts.length} post(s) de hoje verificado(s), ${blockedPostsCount} bloqueado(s), ${alertsCreated} alerta(s), ${emailsSent} e-mail(s).`,
+    );
+  }
+  saveDb();
+
+  return {
+    skipped: false,
+    dateKey,
+    checkedCount: todaysPosts.length,
+    blockedPostsCount,
+    alertsCreated,
+    emailsSent,
+  };
+}
+
+function applyFailureBackoffOrDeadLetter(post: StoredPost, errorMessage: string): void {
+  const maxRetries = Math.max(1, post.maxRetries || DEFAULT_MAX_RETRIES);
+  post.maxRetries = maxRetries;
+  post.retryCount = (post.retryCount || 0) + 1;
+  post.status = 'failed';
+  post.updatedAt = new Date().toISOString();
+
+  if (post.retryCount >= maxRetries || post.simulateError) {
+    post.deadLetter = true;
+    post.nextRetryAt = undefined;
+    post.lastError =
+      post.simulateError
+        ? errorMessage
+        : `${errorMessage} (tentativas automáticas encerradas após ${post.retryCount}/${maxRetries} tentativas — use "Tentar novamente" manualmente)`.slice(0, 480);
+    addAuditLog(
+      'post_dead_letter',
+      `Post ${post.id} movido para erro definitivo após ${post.retryCount}/${maxRetries} tentativa(s): ${errorMessage}`,
+      post.userId,
+    );
+  } else {
+    post.deadLetter = false;
+    const delay = RETRY_DELAYS_MS[Math.min(post.retryCount - 1, RETRY_DELAYS_MS.length - 1)];
+    post.nextRetryAt = new Date(Date.now() + delay).toISOString();
+    post.lastError = errorMessage.slice(0, 480);
+    addAuditLog(
+      'post_error',
+      `Post ${post.id} falhou (tentativa ${post.retryCount}/${maxRetries}): ${errorMessage}. Próxima tentativa automática em ${Math.round(delay / 60_000)} min.`,
+      post.userId,
+    );
+  }
+}
 
 function buildDemoUrl(provider: SocialProvider, handle: string, postId: string): string {
   const cleanHandle = handle.replace(/^@/, '').replace(/[^a-zA-Z0-9._-]/g, '') || 'avatix';
@@ -134,24 +582,27 @@ export async function publishPostById(
     return post;
   }
 
+  if (options?.force || options?.targetAccountId) {
+    if (post.deadLetter) {
+      post.deadLetter = false;
+      post.retryCount = 0;
+    }
+    post.blockedByPermission = false;
+  }
+
   const targetAccounts = post.accountIds
     .map((id) => db.accounts.find((a) => a.id === id && a.userId === post.userId))
     .filter((a): a is StoredAccount => Boolean(a));
 
   if (targetAccounts.length === 0) {
-    post.status = 'failed';
-    post.lastError = 'Nenhuma conta vinculada selecionada para este post.';
-    post.updatedAt = new Date().toISOString();
-    addAuditLog('post_error', `Post ${post.id} falhou: sem conta vinculada.`, post.userId);
+    applyFailureBackoffOrDeadLetter(post, 'Nenhuma conta vinculada selecionada para este post.');
     saveDb();
     return post;
   }
 
   const media = db.media.find((m) => m.id === post.mediaId && m.userId === post.userId);
   if (!media) {
-    post.status = 'failed';
-    post.lastError = 'Mídia associada ao post não foi encontrada no armazenamento.';
-    post.updatedAt = new Date().toISOString();
+    applyFailureBackoffOrDeadLetter(post, 'Mídia associada ao post não foi encontrada no armazenamento.');
     saveDb();
     return post;
   }
@@ -176,6 +627,7 @@ export async function publishPostById(
       post.publishedAt = post.publishedAt || new Date().toISOString();
       post.lastError = undefined;
       post.nextRetryAt = undefined;
+      post.deadLetter = false;
       if (media.hasOriginalFile) {
         if (media.encryptedFilePath) {
           try {
@@ -292,12 +744,14 @@ export async function publishPostById(
     };
 
     try {
-      if (account.status === 'revoked' || account.status === 'expired') {
+      const readiness = validateAccountPublishReadiness(account);
+      if (!readiness.ok) {
         nextResults.push({
           ...baseResult,
           status: 'failed',
-          errorCode: 'ACCOUNT_EXPIRED',
-          error: `A conta ${account.displayName} (${account.handle}) precisa ser reconectada via OAuth.`,
+          errorCode: 'META_PERMISSION_BLOCKED',
+          error: readiness.reason || `A conta ${account.displayName} (${account.handle}) está bloqueada por permissão.`,
+          errorHint: 'Abra a aba Contas e clique em "Revincular" para autorizar novamente sem perder ou duplicar seus posts.',
         });
         continue;
       }
@@ -332,9 +786,11 @@ export async function publishPostById(
         continue;
       }
 
+      const byAccountCaption = post.networkCaptions?.[account.id]?.trim();
+      const byProviderCaption = post.networkCaptions?.[account.provider]?.trim();
       const captionForNetwork = (
-        post.networkCaptions?.[account.id] ||
-        post.networkCaptions?.[account.provider] ||
+        byAccountCaption ||
+        byProviderCaption ||
         post.baseCaption ||
         ''
       ).trim();
@@ -399,6 +855,10 @@ export async function publishPostById(
             externalPostId: outcome.externalPostId,
             publicUrl: outcome.publicUrl,
             ...(outcome.transcodeNotice ? { transcodeNotice: outcome.transcodeNotice } : {}),
+            ...(outcome.tiktokStatus ? { tiktokStatus: outcome.tiktokStatus } : {}),
+            ...(outcome.tiktokPublishId ? { tiktokPublishId: outcome.tiktokPublishId } : {}),
+            ...(outcome.tiktokPrivacyLevel ? { tiktokPrivacyLevel: outcome.tiktokPrivacyLevel } : {}),
+            ...(outcome.tiktokMode ? { tiktokMode: outcome.tiktokMode } : {}),
           });
         } else {
           nextResults.push({
@@ -408,6 +868,10 @@ export async function publishPostById(
             error: outcome.error || `Falha na API oficial da ${meta.shortName}.`,
             ...(outcome.errorHint ? { errorHint: outcome.errorHint } : {}),
             ...(outcome.transcodeNotice ? { transcodeNotice: outcome.transcodeNotice } : {}),
+            ...(outcome.tiktokStatus ? { tiktokStatus: outcome.tiktokStatus } : {}),
+            ...(outcome.tiktokPublishId ? { tiktokPublishId: outcome.tiktokPublishId } : {}),
+            ...(outcome.tiktokPrivacyLevel ? { tiktokPrivacyLevel: outcome.tiktokPrivacyLevel } : {}),
+            ...(outcome.tiktokMode ? { tiktokMode: outcome.tiktokMode } : {}),
           });
         }
         continue;
@@ -481,35 +945,72 @@ export async function publishPostById(
   } else if (publishedCount > 0) {
     post.status = 'partial';
     post.retryCount += 1;
+    const maxRetries = Math.max(1, post.maxRetries || DEFAULT_MAX_RETRIES);
+    post.maxRetries = maxRetries;
     const failedSummary = failedResults
       .map((r) => `${PROVIDER_META[r.provider].shortName}: ${r.error || 'erro'}`)
       .join(' | ');
     post.lastError = `${publishedCount}/${nextResults.length} rede(s) publicada(s). Falha em: ${failedSummary}`.slice(0, 480);
     const delay = RETRY_DELAYS_MS[Math.min(post.retryCount - 1, RETRY_DELAYS_MS.length - 1)];
-    post.nextRetryAt =
-      post.retryCount < post.maxRetries && !post.simulateError && pendingCount === 0
-        ? new Date(Date.now() + delay).toISOString()
-        : undefined;
+    if (post.retryCount < maxRetries && !post.simulateError && pendingCount === 0) {
+      post.nextRetryAt = new Date(Date.now() + delay).toISOString();
+      post.deadLetter = false;
+    } else {
+      post.nextRetryAt = undefined;
+      post.deadLetter = post.retryCount >= maxRetries;
+    }
     addAuditLog(
       'post_partial',
       `Post ${post.id} teve sucesso parcial (${publishedCount}/${nextResults.length}). Original preservado para nova tentativa (${APP_TIMEZONE}).`,
       post.userId,
     );
   } else {
-    post.status = 'failed';
-    post.retryCount += 1;
-    post.lastError =
-      failedResults[0]?.error || 'Falha ao publicar nas redes selecionadas.';
-    const delay = RETRY_DELAYS_MS[Math.min(post.retryCount - 1, RETRY_DELAYS_MS.length - 1)];
-    post.nextRetryAt =
-      post.retryCount < post.maxRetries && !post.simulateError
-        ? new Date(Date.now() + delay).toISOString()
-        : undefined;
-    addAuditLog(
-      'post_error',
-      `Post ${post.id} manteve arquivo original após erro (tentativa ${post.retryCount}, ${APP_TIMEZONE}).`,
-      post.userId,
-    );
+    const allBlocked =
+      failedResults.length > 0 && failedResults.every((r) => r.errorCode === 'META_PERMISSION_BLOCKED');
+    if (allBlocked) {
+      post.status = 'failed';
+      post.blockedByPermission = true;
+      post.deadLetter = true;
+      post.nextRetryAt = undefined;
+      post.retryCount = Math.max(post.retryCount || 0, 1);
+      post.lastError = `Post BLOQUEADO por permissão/token Meta: ${failedResults[0]?.error || 'revincule a conta em Contas'}`.slice(0, 480);
+      post.updatedAt = new Date().toISOString();
+
+      const alertMsg = `${post.lastError} (publicação automática pausada até revincular a conta).`;
+      const alert = addSystemAlert({
+        userId: post.userId,
+        type: 'meta_permission_blocked',
+        severity: 'critical',
+        title: 'Post bloqueado — revincule a conta Meta',
+        message: alertMsg,
+        postId: post.id,
+        accountId: failedResults[0]?.accountId,
+      });
+      const owner = db.users.find((u) => u.id === post.userId);
+      if (owner?.email) {
+        void sendPermissionAlertEmailIfConfigured({
+          toEmail: owner.email,
+          subject: `[Avatix Post] Post bloqueado por permissão Meta`,
+          text: `Olá ${owner.name},\n\nO post ${post.id} foi BLOQUEADO antes do envio para evitar falha silenciosa:\n${alertMsg}\n\nAcesse Contas → Revincular para corrigir sem duplicar seus agendamentos.\n`,
+        }).then((sent) => {
+          if (sent) {
+            alert.emailSent = true;
+            saveDb();
+          }
+        });
+      }
+      addAuditLog(
+        'post_blocked_permission',
+        `Post ${post.id} BLOQUEADO antes da publicação: ${failedResults.map((r) => `${r.provider}:${r.handle}`).join(', ')}.`,
+        post.userId,
+      );
+    } else {
+      post.blockedByPermission = false;
+      applyFailureBackoffOrDeadLetter(
+        post,
+        failedResults[0]?.error || 'Falha ao publicar nas redes selecionadas.',
+      );
+    }
   }
 
   saveDb();
@@ -558,29 +1059,14 @@ export async function runSchedulerTick(
 
   try {
     const now = Date.now();
+    // Register scheduler_tick flow in Firestore telemetry (0 extra reads when evaluating in-memory cache)
+    recordFirestoreMetric('read', 'scheduler_tick', 0);
+
+    // Daily 07:30 America/Sao_Paulo blocked-post permission check
+    void runDailyPermissionAlertCheck(false).catch(() => undefined);
+
     const duePosts = db.posts
-      .filter((p) => {
-        if (inFlightPostIds.has(p.id)) return false;
-        // Crash/restart recovery: rescue posts stuck in 'publishing' for over 2 minutes
-        if (p.status === 'publishing') {
-          const updatedMs = Date.parse(p.updatedAt || '');
-          return Number.isNaN(updatedMs) || now - updatedMs > 120_000;
-        }
-        if (p.status === 'scheduled') {
-          const schedMs = new Date(p.scheduledAt).getTime();
-          return !Number.isNaN(schedMs) && schedMs <= now && p.accountIds.length > 0;
-        }
-        if (
-          (p.status === 'failed' || p.status === 'partial') &&
-          p.nextRetryAt &&
-          p.retryCount < p.maxRetries &&
-          !p.simulateError
-        ) {
-          const retryMs = new Date(p.nextRetryAt).getTime();
-          return !Number.isNaN(retryMs) && retryMs <= now;
-        }
-        return false;
-      })
+      .filter((p) => !inFlightPostIds.has(p.id) && isPostDueNow(p, now))
       .sort((a, b) => new Date(a.scheduledAt).getTime() - new Date(b.scheduledAt).getTime());
 
     dueCount = duePosts.length;
@@ -658,19 +1144,9 @@ export function getSchedulerStatusSnapshot(userId?: string): SchedulerStatusSnap
   const scopedPosts = userId ? db.posts.filter((p) => p.userId === userId) : db.posts;
 
   const pendingScheduledCount = scopedPosts.filter(
-    (p) => p.status === 'scheduled' && p.accountIds.length > 0,
+    (p) => p.status === 'scheduled' && !p.deadLetter && p.accountIds.length > 0,
   ).length;
-  const dueOverdueCount = scopedPosts.filter((p) => {
-    if (p.status === 'scheduled' && p.accountIds.length > 0) {
-      const schedMs = new Date(p.scheduledAt).getTime();
-      return !Number.isNaN(schedMs) && schedMs <= now;
-    }
-    if (p.status === 'partial' && p.nextRetryAt && p.retryCount < p.maxRetries && !p.simulateError) {
-      const retryMs = new Date(p.nextRetryAt).getTime();
-      return !Number.isNaN(retryMs) && retryMs <= now;
-    }
-    return false;
-  }).length;
+  const dueOverdueCount = scopedPosts.filter((p) => isPostDueNow(p, now)).length;
 
   const storedNextMs = state.nextRunAt ? Date.parse(state.nextRunAt) : 0;
   const nextRunAt =

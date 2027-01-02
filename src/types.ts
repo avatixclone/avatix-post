@@ -67,6 +67,8 @@ export type MetaDiscoveryErrorCode =
   | 'PAGE_WITHOUT_INSTAGRAM'
   | 'MISSING_IG_PUBLISH_PERMISSION'
   | 'TOKEN_EXPIRED'
+  | 'TOKEN_UNVERIFIED'
+  | 'RATE_LIMITED'
   | 'DEV_MODE_OR_APP_REVIEW'
   | 'OK';
 
@@ -175,6 +177,52 @@ export interface PublicMediaItem {
 
 export type PostJobStatus = 'pending' | 'publishing' | 'published' | 'failed';
 
+export type TikTokEnvironment = 'sandbox' | 'production';
+export type TikTokPublishMode = 'direct_post' | 'upload_draft';
+export type TikTokResultStatus =
+  | 'draft_sent'
+  | 'publishing'
+  | 'published'
+  | 'private_restricted'
+  | 'failed';
+
+export interface TikTokConfig {
+  environment: TikTokEnvironment;
+  directPostEnabled: boolean;
+  auditApproved: boolean;
+  defaultPublishMode: TikTokPublishMode;
+  requestedScopes: string[];
+  configured: boolean;
+  redirectUri: string;
+}
+
+export interface TikTokCreatorInfo {
+  creatorAvatarUrl?: string;
+  creatorUsername?: string;
+  creatorNickname?: string;
+  privacyLevelOptions: string[];
+  commentDisabled: boolean;
+  duetDisabled: boolean;
+  stitchDisabled: boolean;
+  maxVideoPostDurationSec: number;
+}
+
+export interface TikTokDirectPostConfig {
+  mode: TikTokPublishMode;
+  title: string;
+  privacyLevel: string;
+  disableComment: boolean;
+  disableDuet: boolean;
+  disableStitch: boolean;
+  brandContentToggle: boolean;
+  brandOrganicToggle: boolean;
+  isAigc: boolean;
+  confirmedByOwner: boolean;
+  confirmedAt: string;
+  creatorUsername?: string;
+  creatorMaxDurationSec?: number;
+}
+
 export interface PostResult {
   accountId: string;
   provider: SocialProvider;
@@ -192,6 +240,10 @@ export interface PostResult {
   errorHint?: string;
   transcodeNotice?: string;
   attemptedAt?: string;
+  tiktokStatus?: TikTokResultStatus;
+  tiktokPublishId?: string;
+  tiktokPrivacyLevel?: string;
+  tiktokMode?: TikTokPublishMode;
   metrics?: {
     views: number;
     likes: number;
@@ -214,12 +266,29 @@ export interface PublicPost {
   retryCount: number;
   maxRetries: number;
   nextRetryAt?: string;
+  deadLetter?: boolean;
+  blockedByPermission?: boolean;
   lastError?: string;
   simulateError?: boolean;
   publishedAt?: string;
   results: PostResult[];
+  tiktokConfig?: TikTokDirectPostConfig;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface SystemAlertItem {
+  id: string;
+  userId: string;
+  type: 'meta_permission_blocked' | 'daily_0730_check' | 'mcp_auth' | 'scheduler_dead_letter';
+  severity: 'warning' | 'critical' | 'info';
+  title: string;
+  message: string;
+  postId?: string;
+  accountId?: string;
+  emailSent?: boolean;
+  createdAt: string;
+  dismissedAt?: string;
 }
 
 export interface StorageSummary {
@@ -272,6 +341,8 @@ export interface PublicMcpKey {
   lastUsedAt?: string;
   createdAt: string;
   revokedAt?: string;
+  expiresAt?: string;
+  validityLabel?: string;
 }
 
 export interface McpAuditLogEntry {
@@ -363,6 +434,8 @@ export interface DashboardSnapshot {
   quotaWarning?: string;
   adsAddonConfig?: AdsAddonConfig;
   adsAccess?: UserAdsAccessSummary;
+  systemAlerts?: SystemAlertItem[];
+  tiktokConfig?: TikTokConfig;
 }
 
 export interface AdminSnapshot {
@@ -391,8 +464,19 @@ export interface AdminSnapshot {
     userEmail: string;
     lastError: string;
     retryCount: number;
+    deadLetter?: boolean;
     scheduledAt: string;
     updatedAt: string;
+  }>;
+  archivedErrors?: Array<{
+    id: string;
+    postId: string;
+    userEmail: string;
+    lastError: string;
+    retryCount: number;
+    scheduledAt: string;
+    archivedAt: string;
+    reason: string;
   }>;
   auditLogs: Array<{
     id: string;
@@ -416,6 +500,16 @@ export interface AdminSnapshot {
   firestoreUsage?: FirestoreUsageSnapshot;
   adsAddonConfig?: AdsAddonConfig;
   adsAdminOverview?: AdsAdminOverview;
+  mcpKeys?: Array<PublicMcpKey & { userEmail: string; userName: string; status: 'active' | 'revoked' | 'expired' }>;
+  systemAlerts?: SystemAlertItem[];
+  dailyAlertStatus?: {
+    lastRunDateKey?: string;
+    lastRunAt?: string;
+    emailConfigured: boolean;
+    scheduleLabel: string;
+    todayBlockedCount: number;
+  };
+  tiktokConfig?: TikTokConfig;
 }
 
 export interface FirestoreFlowMetric {
@@ -714,7 +808,7 @@ export const PROVIDER_META: Record<
     shortName: 'TikTok',
     color: '#0F172A',
     bg: '#F1F5F9',
-    approvalNote: 'Exige auditoria do TikTok Content Posting API',
+    approvalNote: 'Content Posting API — Upload/rascunho (video.upload) ou Direct Post (video.publish)',
     rateLimitPerDay: 15,
     maxImageMb: 20,
     maxVideoMb: 287,

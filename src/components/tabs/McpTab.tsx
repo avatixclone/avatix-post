@@ -57,9 +57,28 @@ export const McpTab: React.FC<McpTabProps> = ({
 
   const activeKeys = dashboard.mcpKeys.filter((k) => !k.revokedAt);
   const revokedKeys = dashboard.mcpKeys.filter((k) => Boolean(k.revokedAt));
-  const hasDemoTesteAccount = dashboard.accounts.some(
-    (a) => a.handle === '@teste.avatix' && a.status !== 'revoked',
-  );
+  const duplicateUnusedKeyIds = (() => {
+    const byName = new Map<string, typeof activeKeys>();
+    for (const k of activeKeys) {
+      const keyName = `${k.label.trim().toLowerCase()}::${k.assistantName.trim().toLowerCase()}`;
+      const list = byName.get(keyName) || [];
+      list.push(k);
+      byName.set(keyName, list);
+    }
+    const dups = new Set<string>();
+    for (const list of byName.values()) {
+      if (list.length <= 1) continue;
+      const sorted = list.slice().sort((a, b) => {
+        const aScore = a.lastUsedAt ? Date.parse(a.lastUsedAt) : Date.parse(a.createdAt);
+        const bScore = b.lastUsedAt ? Date.parse(b.lastUsedAt) : Date.parse(b.createdAt);
+        return bScore - aScore;
+      });
+      for (let i = 1; i < sorted.length; i += 1) {
+        if (!sorted[i].lastUsedAt) dups.add(sorted[i].id);
+      }
+    }
+    return dups;
+  })();
 
   const handleCopy = async (text: string, tag: string) => {
     try {
@@ -145,23 +164,23 @@ export const McpTab: React.FC<McpTabProps> = ({
     }
   };
 
-  const handleCreateDemoAccount = async () => {
+  const handleCleanupDuplicateKeys = async () => {
     setError('');
     setNotice('');
     setBusy(true);
     try {
-      const res = await apiRequest<{ created: boolean; dashboard: DashboardSnapshot }>(
-        '/api/mcp/demo-account',
+      const res = await apiRequest<{ revokedCount: number; dashboard: DashboardSnapshot }>(
+        '/api/mcp/keys/cleanup-duplicates',
         { method: 'POST' },
       );
       onUpdate(res.dashboard);
       setNotice(
-        res.created
-          ? 'Conta fictícia @teste.avatix vinculada no modo demonstração para testar com o Muse.'
-          : 'A conta @teste.avatix já está pronta para uso no modo demonstração.',
+        res.revokedCount > 0
+          ? `${res.revokedCount} chave(s) MCP duplicada(s) sem uso revogada(s).`
+          : 'Nenhuma chave duplicada sem uso encontrada.',
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Não foi possível criar a conta @teste.avatix.');
+      setError(err instanceof Error ? err.message : 'Erro ao limpar chaves duplicadas.');
     } finally {
       setBusy(false);
     }
@@ -391,23 +410,14 @@ export const McpTab: React.FC<McpTabProps> = ({
             </li>
           </ol>
 
-          {/* Sandbox Demo Account + Connection Test */}
+          {/* Connection Test */}
           <div className="mt-6 border-t border-[#E4DFEE] pt-5">
-            <h4 className="text-sm font-bold text-[#140B24]">Testar MCP agora com segurança</h4>
+            <h4 className="text-sm font-bold text-[#140B24]">Testar conexão MCP</h4>
             <p className="mt-1 text-xs text-[#584E6E]">
-              Crie a conta demo fictícia <strong>@teste.avatix</strong> ou execute um teste real no servidor MCP.
+              Execute um teste real de handshake e ferramentas disponíveis no servidor MCP.
             </p>
 
             <div className="mt-3 flex flex-wrap items-center gap-2.5">
-              <button
-                type="button"
-                disabled={busy || hasDemoTesteAccount}
-                onClick={() => void handleCreateDemoAccount()}
-                className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-[#D8CEF0] bg-[#F4F2F8] px-4 py-2 text-xs font-bold text-[#5B21B6] hover:bg-[#EAE4F5] disabled:opacity-60"
-              >
-                {hasDemoTesteAccount ? 'Conta @teste.avatix pronta' : 'Criar conta demo @teste.avatix'}
-              </button>
-
               <button
                 type="button"
                 disabled={busy}
@@ -596,6 +606,23 @@ export const McpTab: React.FC<McpTabProps> = ({
             Revogue qualquer chave imediatamente se trocar de assistente ou computador.
           </p>
         </div>
+
+        {duplicateUnusedKeyIds.size > 0 && (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-950">
+            <p>
+              Detectamos <strong>{duplicateUnusedKeyIds.size}</strong> chave(s) MCP duplicada(s) com o
+              mesmo nome e sem uso. Recomendamos revogar as excedentes por segurança.
+            </p>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleCleanupDuplicateKeys()}
+              className="min-h-[36px] rounded-lg bg-[#5B21B6] px-3 text-xs font-bold text-white hover:bg-[#4C1D95] disabled:opacity-60"
+            >
+              Revogar duplicadas sem uso
+            </button>
+          </div>
+        )}
 
         {dashboard.mcpKeys.length === 0 ? (
           <p className="mt-4 text-sm text-[#584E6E]">

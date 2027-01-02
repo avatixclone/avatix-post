@@ -369,9 +369,14 @@ export const AdsTab: React.FC<AdsTabProps> = ({ dashboard, onGoToPlan }) => {
 
           <button
             type="button"
-            disabled={overview.publishedPostsForBoost.length === 0}
+            disabled={overview.mode === 'demo' || overview.publishedPostsForBoost.length === 0}
+            title={
+              overview.mode === 'demo'
+                ? 'Indisponível em modo demonstração. Aguarde aprovação oficial Google Ads / Meta Ads.'
+                : undefined
+            }
             onClick={openBoostModal}
-            className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-[#A3E635] px-4 text-sm font-bold text-[#140B24] hover:bg-[#84CC16] disabled:opacity-50"
+            className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-[#A3E635] px-4 text-sm font-bold text-[#140B24] hover:bg-[#84CC16] disabled:cursor-not-allowed disabled:opacity-45"
           >
             <Sparkles className="h-4 w-4" />
             Impulsionar post
@@ -421,8 +426,10 @@ export const AdsTab: React.FC<AdsTabProps> = ({ dashboard, onGoToPlan }) => {
             ))}
           </ul>
           <p className="mt-2 text-xs text-amber-900">
-            <strong>Recargas financeiras:</strong> nenhuma cobrança de Pix/boleto/cartão de verba é feita no
-            Avatix Post. Use o botão &ldquo;Recarregar&rdquo; para abrir o faturamento oficial do Google Ads ou Meta.
+            <strong>Botões bloqueados em demonstração:</strong> Pausar/Ativar, Orçamento, Impulsionar e
+            Recarregar ficam desabilitados sobre dados demo para evitar qualquer falsa impressão de ação real.
+            Quando as APIs oficiais forem aprovadas, &ldquo;Recarregar&rdquo; abrirá apenas o faturamento oficial
+            do Google Ads ou Meta (zero Pix/cartão dentro do Avatix Post).
           </p>
         </div>
       )}
@@ -499,16 +506,28 @@ export const AdsTab: React.FC<AdsTabProps> = ({ dashboard, onGoToPlan }) => {
                       : 'Pós-pago'}
                   </p>
                 </div>
-                <a
-                  href={acc.billingUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#140B24] px-3 text-xs font-bold text-white hover:bg-[#2A164F]"
-                >
-                  <Wallet className="h-3.5 w-3.5 text-[#A3E635]" />
-                  Recarregar
-                  <ExternalLink className="h-3 w-3 opacity-80" />
-                </a>
+                {acc.mode === 'demo' ? (
+                  <button
+                    type="button"
+                    disabled
+                    title="Desabilitado em modo demonstração. Conecte uma conta oficial após aprovação Google/Meta."
+                    className="inline-flex min-h-[36px] cursor-not-allowed items-center gap-1.5 rounded-lg bg-[#E4DFEE] px-3 text-xs font-bold text-[#584E6E] opacity-75"
+                  >
+                    <Wallet className="h-3.5 w-3.5" />
+                    Recarregar (demo)
+                  </button>
+                ) : (
+                  <a
+                    href={acc.billingUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#140B24] px-3 text-xs font-bold text-white hover:bg-[#2A164F]"
+                  >
+                    <Wallet className="h-3.5 w-3.5 text-[#A3E635]" />
+                    Recarregar
+                    <ExternalLink className="h-3 w-3 opacity-80" />
+                  </a>
+                )}
               </div>
             </div>
           ))}
@@ -784,14 +803,19 @@ export const AdsTab: React.FC<AdsTabProps> = ({ dashboard, onGoToPlan }) => {
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={busy || camp.mode === 'demo' || overview.mode === 'demo'}
+                      title={
+                        camp.mode === 'demo' || overview.mode === 'demo'
+                          ? 'Desabilitado em modo demonstração — conecte uma conta oficial.'
+                          : undefined
+                      }
                       onClick={() =>
                         setStatusConfirm({
                           campaign: camp,
                           targetStatus: camp.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE',
                         })
                       }
-                      className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3 text-xs font-bold ${
+                      className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3 text-xs font-bold disabled:cursor-not-allowed disabled:opacity-45 ${
                         camp.status === 'ACTIVE'
                           ? 'border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
                           : 'bg-[#15803D] text-white hover:bg-[#166534]'
@@ -810,14 +834,19 @@ export const AdsTab: React.FC<AdsTabProps> = ({ dashboard, onGoToPlan }) => {
 
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={busy || camp.mode === 'demo' || overview.mode === 'demo'}
+                      title={
+                        camp.mode === 'demo' || overview.mode === 'demo'
+                          ? 'Desabilitado em modo demonstração — conecte uma conta oficial.'
+                          : undefined
+                      }
                       onClick={() =>
                         setBudgetConfirm({
                           campaign: camp,
                           valueReais: (camp.dailyBudgetCents / 100).toFixed(2),
                         })
                       }
-                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E4DFEE] bg-white px-3 text-xs font-semibold text-[#140B24] hover:bg-[#F4F2F8]"
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E4DFEE] bg-white px-3 text-xs font-semibold text-[#140B24] hover:bg-[#F4F2F8] disabled:cursor-not-allowed disabled:opacity-45"
                     >
                       <SlidersHorizontal className="h-3.5 w-3.5 text-[#5B21B6]" />
                       Orçamento

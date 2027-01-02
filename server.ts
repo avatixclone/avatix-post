@@ -9,9 +9,12 @@ import {
   type AdminSnapshot,
   type DashboardSnapshot,
   type SocialProvider,
+  type TikTokDirectPostConfig,
 } from './src/types.ts';
+import { validateAndNormalizeHashtags } from './src/lib/captionUtils.ts';
 import {
   createDecryptedFileStream,
+  decryptString,
   encryptBuffer,
   encryptFilesSequentiallyToFile,
   encryptString,
@@ -47,11 +50,16 @@ import {
   prepareMetaDeliveryAsset,
 } from './server/mediaDelivery.ts';
 import {
+  getSaoPauloDateAndHour,
   getSchedulerStatusSnapshot,
+  isEmailAlertConfigured,
   loadDecryptedMediaBuffer,
   publishPostById,
+  relinkAccountOnPosts,
+  runDailyPermissionAlertCheck,
   runSchedulerTick,
   startScheduler,
+  validateAccountPublishReadiness,
 } from './server/publisher.ts';
 import {
   MCP_TOOLS,
@@ -79,6 +87,7 @@ import {
 import {
   fetchAccountProfile,
   fetchMetaAuthorizedPages,
+  fetchTikTokCreatorInfo,
   getCachedSignedMedia,
   lookupManualMetaPageByInput,
   maskMetaTargetId,
@@ -99,6 +108,7 @@ import {
   countPostsInMonth,
   countPostsThisMonth,
   getDb,
+  getEffectiveTikTokConfig,
   getUserMediaDir,
   getUserPlan,
   getUserThumbsDir,
@@ -112,6 +122,7 @@ import {
   toPublicMcpKey,
   toPublicMedia,
   toPublicPost,
+  updateTikTokSettings,
   toPublicUser,
   type StoredAccount,
   type StoredHashtag,
@@ -393,13 +404,22 @@ function buildDashboardSnapshot(user: StoredUser, req?: Request, quotaWarning?: 
       : Boolean(process.env.ASAAS_SANDBOX_API_KEY?.trim() || process.env.ASAAS_API_KEY?.trim());
   const usage = computeUsageBreakdown(user.id);
 
-  const userAccounts = db.accounts.filter((a) => a.userId === user.id);
+  const userAccountsRaw = db.accounts.filter((a) => a.userId === user.id);
+  // Deduplicate Google Drive cards so only 1 active/newest Drive card is shown
+  const driveAccounts = userAccountsRaw
+    .filter((a) => a.provider === 'google_drive' && a.status !== 'revoked')
+    .sort((a, b) => Date.parse(b.lastCheckedAt || b.createdAt) - Date.parse(a.lastCheckedAt || a.createdAt));
+  const keptDriveId = driveAccounts[0]?.id;
+  const userAccounts = userAccountsRaw.filter(
+    (a) => a.provider !== 'google_drive' || a.status === 'revoked' || a.id === keptDriveId,
+  );
   const activeAccounts = userAccounts.filter((a) => a.status !== 'revoked');
 
-  // Detect duplicate non-revoked accounts sharing exact provider + official externalId
+  // Detect duplicate non-revoked social accounts sharing exact provider + official externalId
   const seenKeys = new Set<string>();
   let duplicateAccountsCount = 0;
   for (const a of activeAccounts) {
+    if (a.provider === 'google_drive') continue;
     const ext = String(a.externalId || '').trim();
     if (!ext) continue;
     const key = `${a.provider}::${ext}`;
@@ -475,6 +495,10 @@ function buildDashboardSnapshot(user: StoredUser, req?: Request, quotaWarning?: 
     quotaWarning,
     adsAddonConfig: getAdsAddonConfig(),
     adsAccess: resolveUserAdsAccess(user),
+    systemAlerts: (db.systemAlerts || [])
+      .filter((a) => a.userId === user.id && !a.dismissedAt)
+      .slice(0, 20),
+    tiktokConfig: getEffectiveTikTokConfig(getCallbackUrl('tiktok', req)),
   };
 }
 
@@ -490,7 +514,9 @@ function buildAdminSnapshot(): AdminSnapshot {
       const userPosts = db.posts.filter((p) => p.userId === u.id);
       return {
         ...toPublicUser(u),
-        accountsCount: db.accounts.filter((a) => a.userId === u.id && a.status !== 'revoked').length,
+        accountsCount: db.accounts.filter(
+          (a) => a.userId === u.id && a.provider !== 'google_drive' && a.status !== 'revoked',
+        ).length,
         postsCount: userPosts.length,
         failedPostsCount: userPosts.filter((p) => p.status === 'failed' || p.status === 'partial').length,
         storageUsedBytes: storage.usedBytes,
@@ -527,9 +553,20 @@ function buildAdminSnapshot(): AdminSnapshot {
         userEmail: userMap.get(p.userId)?.email ?? '—',
         lastError: p.lastError || '',
         retryCount: p.retryCount,
+        deadLetter: Boolean(p.deadLetter),
         scheduledAt: p.scheduledAt,
         updatedAt: p.updatedAt,
       })),
+    archivedErrors: (db.archivedErrors || []).slice(0, 80).map((e) => ({
+      id: e.id,
+      postId: e.postId,
+      userEmail: e.userEmail,
+      lastError: e.lastError,
+      retryCount: e.retryCount,
+      scheduledAt: e.scheduledAt,
+      archivedAt: e.archivedAt,
+      reason: e.reason,
+    })),
     auditLogs: db.auditLogs.slice(0, 80),
     scheduler: getSchedulerStatusSnapshot(),
     metaAccountsDiagnostics: db.accounts
@@ -556,6 +593,45 @@ function buildAdminSnapshot(): AdminSnapshot {
     ),
     adsAddonConfig: getAdsAddonConfig(),
     adsAdminOverview: buildAdsAdminOverview(),
+    mcpKeys: db.mcpKeys
+      .slice()
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .map((k) => {
+        const owner = userMap.get(k.userId);
+        const expMs = k.expiresAt ? Date.parse(k.expiresAt) : NaN;
+        const status: 'active' | 'revoked' | 'expired' = k.revokedAt
+          ? 'revoked'
+          : !Number.isNaN(expMs) && expMs <= Date.now()
+            ? 'expired'
+            : 'active';
+        return {
+          ...toPublicMcpKey(k),
+          userEmail: owner?.email ?? '—',
+          userName: owner?.name ?? 'Cliente',
+          status,
+        };
+      }),
+    systemAlerts: (db.systemAlerts || []).filter((a) => !a.dismissedAt).slice(0, 40),
+    dailyAlertStatus: {
+      lastRunDateKey: db.lastDailyAlertDateKey,
+      lastRunAt: db.lastDailyAlertRunAt,
+      emailConfigured: isEmailAlertConfigured(),
+      scheduleLabel: 'Diário às 07:30 (America/Sao_Paulo)',
+      todayBlockedCount: (() => {
+        const todayKey = getSaoPauloDateAndHour(new Date()).dateKey;
+        return db.posts.filter((p) => {
+          if (p.status === 'published' || p.status === 'draft') return false;
+          const pk = getSaoPauloDateAndHour(new Date(p.scheduledAt)).dateKey;
+          if (pk !== todayKey) return false;
+          if (p.blockedByPermission) return true;
+          return (p.accountIds || []).some((id) => {
+            const acc = db.accounts.find((a) => a.id === id && a.userId === p.userId);
+            return acc ? !validateAccountPublishReadiness(acc).ok : true;
+          });
+        }).length;
+      })(),
+    },
+    tiktokConfig: getEffectiveTikTokConfig(),
   };
 }
 
@@ -1296,9 +1372,14 @@ async function bootstrapServer() {
 
         await persistAccountToFirestore(entry.firebaseIdToken, existing, false);
         crossSyncMetaLinkedPageName(existing);
+        const relinkInfo = relinkAccountOnPosts(entry.userId, existing, reconnectTarget ? [reconnectTarget.id] : undefined);
+        for (const pid of relinkInfo.updatedPostIds) {
+          const updatedPost = db.posts.find((p) => p.id === pid);
+          if (updatedPost) await persistPostToFirestore(entry.firebaseIdToken, updatedPost, false);
+        }
         addAuditLog(
           'account_oauth',
-          `Conta ${PROVIDER_META[entry.provider].shortName} (${existing.displayName}) atualizada via OAuth.`,
+          `Conta ${PROVIDER_META[entry.provider].shortName} (${existing.displayName}) atualizada via OAuth${relinkInfo.relinkedPostsCount > 0 ? ` — ${relinkInfo.relinkedPostsCount} post(s) revinculado(s) sem duplicar` : ''}.`,
           entry.userId,
         );
         saveDb();
@@ -1364,9 +1445,14 @@ async function bootstrapServer() {
       await persistAccountToFirestore(entry.firebaseIdToken, account, true);
       db.accounts.push(account);
       crossSyncMetaLinkedPageName(account);
+      const relinkCreated = relinkAccountOnPosts(entry.userId, account);
+      for (const pid of relinkCreated.updatedPostIds) {
+        const updatedPost = db.posts.find((p) => p.id === pid);
+        if (updatedPost) await persistPostToFirestore(entry.firebaseIdToken, updatedPost, false);
+      }
       addAuditLog(
         'account_oauth',
-        `Conta ${PROVIDER_META[entry.provider].shortName} (${account.displayName}) conectada via OAuth oficial.`,
+        `Conta ${PROVIDER_META[entry.provider].shortName} (${account.displayName}) conectada via OAuth oficial${relinkCreated.relinkedPostsCount > 0 ? ` — ${relinkCreated.relinkedPostsCount} post(s) revinculado(s) sem duplicar` : ''}.`,
         entry.userId,
       );
       saveDb();
@@ -1755,7 +1841,8 @@ async function bootstrapServer() {
       account.igDisplayName = prof.igDisplayName;
       account.igAvatarUrl = prof.igAvatarUrl;
       account.metaTasks = prof.metaTasks;
-      account.metaPermissions = prof.metaPermissions;
+      account.metaPermissions =
+        prof.metaPermissions ?? (account.provider === 'tiktok' ? account.metaPermissions : undefined);
       account.metaDiagnostic = prof.metaDiagnostic;
       account.profileFetchError = undefined;
       if (prof.pageAccessToken) {
@@ -2159,13 +2246,18 @@ async function bootstrapServer() {
       addedCount += 1;
     }
 
+    const relinkFromPage = relinkAccountOnPosts(user.id, account);
+    for (const pid of relinkFromPage.updatedPostIds) {
+      const updatedPost = db.posts.find((p) => p.id === pid);
+      if (updatedPost) await persistPostToFirestore(req.firebaseIdToken, updatedPost, false);
+    }
     addAuditLog(
       'meta_pages_selected',
       `Página(s) Meta configurada(s) em ${PROVIDER_META[account.provider].shortName}: ${chosenPages.map((p) => p.pageName).join(', ')}.`,
       user.id,
     );
     saveDb();
-    res.json({ updated: updatedCount, added: addedCount, dashboard: buildDashboardSnapshot(user, req) });
+    res.json({ updated: updatedCount, added: addedCount, relinkedPostsCount: relinkFromPage.relinkedPostsCount, dashboard: buildDashboardSnapshot(user, req) });
   });
 
   app.post('/api/accounts/refresh-all', requireAuth, async (req: AuthedRequest, res) => {
@@ -3820,7 +3912,27 @@ async function bootstrapServer() {
     }
 
     const created: StoredPost[] = [];
+    const hashtagWarnings: string[] = [];
     const nowIso = new Date().toISOString();
+
+    for (const raw of items) {
+      const validAccountIds = Array.isArray(raw?.accountIds)
+        ? Array.from(
+            new Set(
+              (raw.accountIds as string[]).filter((id) =>
+                db.accounts.some((a) => a.id === id && a.userId === user.id && a.provider !== 'google_drive'),
+              ),
+            ),
+          )
+        : [];
+      if (validAccountIds.length === 0) {
+        res.status(400).json({
+          error: 'Selecione ao menos uma conta social vinculada antes de agendar. Posts sem conta vinculada são bloqueados para evitar erro na fila.',
+        });
+        return;
+      }
+    }
+
     for (const raw of items) {
       const mediaId = String(raw?.mediaId || '');
       const mediaExists = db.media.some((m) => m.id === mediaId && m.userId === user.id);
@@ -3830,36 +3942,99 @@ async function bootstrapServer() {
         ? new Date(String(raw.scheduledAt)).toISOString()
         : new Date(Date.now() + 3600_000).toISOString();
 
-      const validAccountIds = Array.isArray(raw?.accountIds)
-        ? (raw.accountIds as string[]).filter((id) =>
+      const validAccountIds = Array.from(
+        new Set(
+          (raw.accountIds as string[]).filter((id) =>
             db.accounts.some((a) => a.id === id && a.userId === user.id && a.provider !== 'google_drive'),
-          )
-        : [];
+          ),
+        ),
+      );
 
       const safeNetworkCaptions: Record<string, string> = {};
       if (typeof raw?.networkCaptions === 'object' && raw.networkCaptions && !Array.isArray(raw.networkCaptions)) {
         for (const [k, v] of Object.entries(raw.networkCaptions as Record<string, unknown>).slice(0, 10)) {
           if (typeof v === 'string' && v.trim()) {
-            safeNetworkCaptions[String(k).slice(0, 40)] = v.slice(0, 2200);
+            safeNetworkCaptions[String(k).slice(0, 40)] = v.trim().slice(0, 2200);
           }
         }
+      }
+
+      const hashtagCheck = validateAndNormalizeHashtags(
+        Array.isArray(raw?.hashtags) ? raw.hashtags.map(String) : undefined,
+      );
+      if (hashtagCheck.warnings.length > 0) {
+        hashtagWarnings.push(...hashtagCheck.warnings);
+      }
+
+      const targetsTikTokOAuth = validAccountIds.some((id) => {
+        const acc = db.accounts.find((a) => a.id === id && a.userId === user.id);
+        return Boolean(acc && acc.provider === 'tiktok' && acc.mode === 'oauth');
+      });
+      const incomingTtCfg =
+        raw?.tiktokConfig && typeof raw.tiktokConfig === 'object'
+          ? (raw.tiktokConfig as Partial<TikTokDirectPostConfig>)
+          : undefined;
+      let safeTikTokConfig: TikTokDirectPostConfig | undefined;
+      if (incomingTtCfg) {
+        const mode = incomingTtCfg.mode === 'upload_draft' ? 'upload_draft' : 'direct_post';
+        if (mode === 'direct_post' && targetsTikTokOAuth) {
+          if (!incomingTtCfg.confirmedByOwner) {
+            res.status(400).json({
+              error: 'Para agendar Direct Post no TikTok, confirme explicitamente as opções de privacidade, interações, divulgação comercial e IA.',
+            });
+            return;
+          }
+          if (!String(incomingTtCfg.privacyLevel || '').trim()) {
+            res.status(400).json({
+              error: 'Escolha manualmente o nível de privacidade do vídeo no TikTok antes de agendar.',
+            });
+            return;
+          }
+        }
+        safeTikTokConfig = {
+          mode,
+          title: String(incomingTtCfg.title || raw?.baseCaption || '').slice(0, 2200),
+          privacyLevel: String(incomingTtCfg.privacyLevel || '').trim().slice(0, 64),
+          disableComment: Boolean(incomingTtCfg.disableComment),
+          disableDuet: Boolean(incomingTtCfg.disableDuet),
+          disableStitch: Boolean(incomingTtCfg.disableStitch),
+          brandContentToggle: Boolean(incomingTtCfg.brandContentToggle),
+          brandOrganicToggle: Boolean(incomingTtCfg.brandOrganicToggle),
+          isAigc: Boolean(incomingTtCfg.isAigc || raw?.aiGenerated),
+          confirmedByOwner: Boolean(incomingTtCfg.confirmedByOwner),
+          confirmedAt: incomingTtCfg.confirmedAt
+            ? String(incomingTtCfg.confirmedAt).slice(0, 64)
+            : nowIso,
+          ...(incomingTtCfg.creatorUsername
+            ? { creatorUsername: String(incomingTtCfg.creatorUsername).slice(0, 100) }
+            : {}),
+          ...(typeof incomingTtCfg.creatorMaxDurationSec === 'number'
+            ? { creatorMaxDurationSec: incomingTtCfg.creatorMaxDurationSec }
+            : {}),
+        };
+      } else if (targetsTikTokOAuth && getEffectiveTikTokConfig().defaultPublishMode === 'direct_post') {
+        res.status(400).json({
+          error: 'Publicação direta no TikTok exige confirmação explícita (creator_info, privacidade sem pré-marcar, interações, divulgação comercial e IA).',
+        });
+        return;
       }
 
       const post: StoredPost = {
         id: newId('post'),
         userId: user.id,
         mediaId,
-        status: validAccountIds.length > 0 ? 'scheduled' : 'draft',
+        status: 'scheduled',
         scheduledAt,
         baseCaption: String(raw?.baseCaption || '').slice(0, 2200),
         networkCaptions: safeNetworkCaptions,
         accountIds: validAccountIds,
         aiGenerated: Boolean(raw?.aiGenerated),
-        hashtags: Array.isArray(raw?.hashtags) ? raw.hashtags.map(String).slice(0, 30) : [],
+        hashtags: hashtagCheck.normalized,
         retryCount: 0,
         maxRetries: 3,
         simulateError: Boolean(raw?.simulateError),
         results: [],
+        ...(safeTikTokConfig ? { tiktokConfig: safeTikTokConfig } : {}),
         createdAt: nowIso,
         updatedAt: nowIso,
       };
@@ -3870,7 +4045,11 @@ async function bootstrapServer() {
 
     addAuditLog('batch_schedule', `${created.length} post(s) agendado(s) em lote.`, user.id);
     saveDb();
-    res.status(201).json({ count: created.length, dashboard: buildDashboardSnapshot(user, req) });
+    res.status(201).json({
+      count: created.length,
+      hashtagWarnings: Array.from(new Set(hashtagWarnings)),
+      dashboard: buildDashboardSnapshot(user, req),
+    });
   });
 
   app.patch('/api/posts/:id', requireAuth, async (req: AuthedRequest, res) => {
@@ -3881,41 +4060,89 @@ async function bootstrapServer() {
       res.status(404).json({ error: 'Post não encontrado.' });
       return;
     }
+    if (post.status === 'published') {
+      res.status(400).json({ error: 'Posts já publicados não podem ser editados. O histórico é protegido.' });
+      return;
+    }
+
+    let hashtagWarnings: string[] = [];
 
     if (typeof req.body?.baseCaption === 'string') {
       post.baseCaption = req.body.baseCaption.slice(0, 2200);
     }
-    if (typeof req.body?.networkCaptions === 'object' && req.body.networkCaptions !== null) {
-      post.networkCaptions = req.body.networkCaptions as Record<string, string>;
+    if (typeof req.body?.networkCaptions === 'object' && req.body.networkCaptions !== null && !Array.isArray(req.body.networkCaptions)) {
+      const cleanedNetCaps: Record<string, string> = {};
+      for (const [k, v] of Object.entries(req.body.networkCaptions as Record<string, unknown>).slice(0, 10)) {
+        if (typeof v === 'string' && v.trim()) {
+          cleanedNetCaps[String(k).slice(0, 40)] = v.trim().slice(0, 2200);
+        }
+      }
+      post.networkCaptions = cleanedNetCaps;
     }
     if (typeof req.body?.scheduledAt === 'string' && !Number.isNaN(Date.parse(req.body.scheduledAt))) {
       post.scheduledAt = new Date(req.body.scheduledAt).toISOString();
     }
     if (Array.isArray(req.body?.accountIds)) {
-      post.accountIds = (req.body.accountIds as string[]).filter((id) =>
-        db.accounts.some((a) => a.id === id && a.userId === user.id && a.provider !== 'google_drive'),
+      const validIds = Array.from(
+        new Set(
+          (req.body.accountIds as string[]).filter((id) =>
+            db.accounts.some((a) => a.id === id && a.userId === user.id && a.provider !== 'google_drive'),
+          ),
+        ),
       );
+      if (validIds.length === 0) {
+        res.status(400).json({ error: 'Mantenha ao menos uma conta social vinculada neste post.' });
+        return;
+      }
+      post.accountIds = validIds;
     }
     if (typeof req.body?.aiGenerated === 'boolean') {
       post.aiGenerated = req.body.aiGenerated;
     }
     if (typeof req.body?.simulateError === 'boolean') {
-      post.simulateError = req.body.simulateError;
+      post.simulateError = process.env.NODE_ENV === 'production' ? false : req.body.simulateError;
     }
     if (Array.isArray(req.body?.hashtags)) {
-      post.hashtags = (req.body.hashtags as string[]).map(String).slice(0, 30);
+      const hashtagCheck = validateAndNormalizeHashtags((req.body.hashtags as string[]).map(String));
+      post.hashtags = hashtagCheck.normalized;
+      hashtagWarnings = hashtagCheck.warnings;
     }
     if (req.body?.status === 'paused' || req.body?.status === 'scheduled' || req.body?.status === 'draft') {
-      if (post.status !== 'published') {
-        post.status = req.body.status;
+      post.status = req.body.status;
+    }
+    if (req.body?.tiktokConfig && typeof req.body.tiktokConfig === 'object') {
+      const incoming = req.body.tiktokConfig as Partial<TikTokDirectPostConfig>;
+      const mode = incoming.mode === 'upload_draft' ? 'upload_draft' : 'direct_post';
+      if (mode === 'direct_post' && (!incoming.confirmedByOwner || !String(incoming.privacyLevel || '').trim())) {
+        res.status(400).json({
+          error: 'Confirmação explícita do dono e escolha manual de privacidade são obrigatórias para Direct Post no TikTok.',
+        });
+        return;
       }
+      post.tiktokConfig = {
+        mode,
+        title: String(incoming.title || post.baseCaption || '').slice(0, 2200),
+        privacyLevel: String(incoming.privacyLevel || '').trim().slice(0, 64),
+        disableComment: Boolean(incoming.disableComment),
+        disableDuet: Boolean(incoming.disableDuet),
+        disableStitch: Boolean(incoming.disableStitch),
+        brandContentToggle: Boolean(incoming.brandContentToggle),
+        brandOrganicToggle: Boolean(incoming.brandOrganicToggle),
+        isAigc: Boolean(incoming.isAigc || post.aiGenerated),
+        confirmedByOwner: Boolean(incoming.confirmedByOwner),
+        confirmedAt: incoming.confirmedAt ? String(incoming.confirmedAt).slice(0, 64) : new Date().toISOString(),
+        ...(incoming.creatorUsername
+          ? { creatorUsername: String(incoming.creatorUsername).slice(0, 100) }
+          : {}),
+        ...(typeof incoming.creatorMaxDurationSec === 'number'
+          ? { creatorMaxDurationSec: incoming.creatorMaxDurationSec }
+          : {}),
+      };
     }
     post.updatedAt = new Date().toISOString();
-    if (post.status !== 'published') {
-      await persistPostToFirestore(req.firebaseIdToken, post, false);
-    }
+    await persistPostToFirestore(req.firebaseIdToken, post, false);
     saveDb();
-    res.json({ dashboard: buildDashboardSnapshot(user, req) });
+    res.json({ hashtagWarnings, dashboard: buildDashboardSnapshot(user, req) });
   });
 
   app.post('/api/posts/:id/duplicate', requireAuth, async (req: AuthedRequest, res) => {
@@ -3924,6 +4151,15 @@ async function bootstrapServer() {
     const source = db.posts.find((p) => p.id === req.params.id && p.userId === user.id);
     if (!source) {
       res.status(404).json({ error: 'Post não encontrado.' });
+      return;
+    }
+    const validAccountIds = (source.accountIds || []).filter((id) =>
+      db.accounts.some((a) => a.id === id && a.userId === user.id && a.provider !== 'google_drive'),
+    );
+    if (validAccountIds.length === 0) {
+      res.status(400).json({
+        error: 'Não é possível duplicar um post sem conta vinculada. Vincule ao menos uma conta primeiro.',
+      });
       return;
     }
     const plan = getUserPlan(user);
@@ -3939,9 +4175,12 @@ async function bootstrapServer() {
     const duplicated: StoredPost = {
       ...source,
       id: newId('post'),
-      status: source.accountIds.length > 0 ? 'scheduled' : 'draft',
+      accountIds: Array.from(new Set(validAccountIds)),
+      status: 'scheduled',
       scheduledAt: nextDate,
       retryCount: 0,
+      deadLetter: false,
+      blockedByPermission: false,
       lastError: undefined,
       nextRetryAt: undefined,
       publishedAt: undefined,
@@ -3984,10 +4223,40 @@ async function bootstrapServer() {
       return;
     }
     if (typeof req.body?.simulateError === 'boolean') {
-      post.simulateError = req.body.simulateError;
+      post.simulateError = process.env.NODE_ENV === 'production' ? false : req.body.simulateError;
       saveDb();
     } else {
       post.simulateError = false;
+    }
+    if (req.body?.tiktokConfig && typeof req.body.tiktokConfig === 'object') {
+      const incoming = req.body.tiktokConfig as Partial<TikTokDirectPostConfig>;
+      const mode = incoming.mode === 'upload_draft' ? 'upload_draft' : 'direct_post';
+      if (mode === 'direct_post' && (!incoming.confirmedByOwner || !String(incoming.privacyLevel || '').trim())) {
+        res.status(400).json({
+          error: 'Confirmação explícita e escolha manual de privacidade são obrigatórias para Direct Post no TikTok.',
+        });
+        return;
+      }
+      post.tiktokConfig = {
+        mode,
+        title: String(incoming.title || post.baseCaption || '').slice(0, 2200),
+        privacyLevel: String(incoming.privacyLevel || '').trim().slice(0, 64),
+        disableComment: Boolean(incoming.disableComment),
+        disableDuet: Boolean(incoming.disableDuet),
+        disableStitch: Boolean(incoming.disableStitch),
+        brandContentToggle: Boolean(incoming.brandContentToggle),
+        brandOrganicToggle: Boolean(incoming.brandOrganicToggle),
+        isAigc: Boolean(incoming.isAigc || post.aiGenerated),
+        confirmedByOwner: Boolean(incoming.confirmedByOwner),
+        confirmedAt: incoming.confirmedAt ? String(incoming.confirmedAt).slice(0, 64) : new Date().toISOString(),
+        ...(incoming.creatorUsername
+          ? { creatorUsername: String(incoming.creatorUsername).slice(0, 100) }
+          : {}),
+        ...(typeof incoming.creatorMaxDurationSec === 'number'
+          ? { creatorMaxDurationSec: incoming.creatorMaxDurationSec }
+          : {}),
+      };
+      saveDb();
     }
     const updated = await publishPostById(post.id, {
       force: true,
@@ -4021,7 +4290,7 @@ async function bootstrapServer() {
       return;
     }
     if (typeof req.body?.simulateError === 'boolean') {
-      post.simulateError = req.body.simulateError;
+      post.simulateError = process.env.NODE_ENV === 'production' ? false : req.body.simulateError;
     } else {
       post.simulateError = false;
     }
@@ -4079,6 +4348,15 @@ async function bootstrapServer() {
   app.delete('/api/posts/:id', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const db = getDb();
+    const target = db.posts.find((p) => p.id === req.params.id && p.userId === user.id);
+    if (!target) {
+      res.status(404).json({ error: 'Post não encontrado.' });
+      return;
+    }
+    if (target.status === 'published') {
+      res.status(400).json({ error: 'Posts já publicados não podem ser excluídos. O histórico é protegido.' });
+      return;
+    }
     await deletePostFromFirestore(req.firebaseIdToken, user.id, String(req.params.id));
     db.posts = db.posts.filter((p) => !(p.id === req.params.id && p.userId === user.id));
     saveDb();
@@ -4426,7 +4704,7 @@ async function bootstrapServer() {
     if (typeof req.body?.allowAdsActions === 'boolean') {
       key.allowAdsActions = req.body.allowAdsActions;
     }
-    await persistMcpKeyToFirestore(req.firebaseIdToken, key, false);
+    await persistMcpKeyToFirestore(req.firebaseIdToken, key, false, 'permissions');
     addAuditLog('mcp_key_updated', `Permissões da chave MCP "${key.label}" atualizadas.`, user.id);
     saveDb();
     res.json({ key: toPublicMcpKey(key), dashboard: buildDashboardSnapshot(user, req) });
@@ -4442,11 +4720,54 @@ async function bootstrapServer() {
     }
     if (!key.revokedAt) {
       key.revokedAt = new Date().toISOString();
-      await persistMcpKeyToFirestore(req.firebaseIdToken, key, false);
+      await persistMcpKeyToFirestore(req.firebaseIdToken, key, false, 'usage');
       addAuditLog('mcp_key_revoked', `Chave MCP "${key.label}" revogada imediatamente.`, user.id);
       saveDb();
     }
     res.json({ ok: true, dashboard: buildDashboardSnapshot(user, req) });
+  });
+
+  app.post('/api/mcp/keys/cleanup-duplicates', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const activeByLabel = new Map<string, StoredMcpKey[]>();
+    for (const k of db.mcpKeys) {
+      if (k.userId !== user.id || k.revokedAt) continue;
+      const keyName = `${k.label.trim().toLowerCase()}::${k.assistantName.trim().toLowerCase()}`;
+      const list = activeByLabel.get(keyName) || [];
+      list.push(k);
+      activeByLabel.set(keyName, list);
+    }
+
+    let revokedCount = 0;
+    const nowIso = new Date().toISOString();
+    for (const list of activeByLabel.values()) {
+      if (list.length <= 1) continue;
+      // Keep the most recently used (or newest) key; revoke unused duplicate older keys
+      const sorted = list.slice().sort((a, b) => {
+        const aScore = a.lastUsedAt ? Date.parse(a.lastUsedAt) : Date.parse(a.createdAt);
+        const bScore = b.lastUsedAt ? Date.parse(b.lastUsedAt) : Date.parse(b.createdAt);
+        return bScore - aScore;
+      });
+      for (let i = 1; i < sorted.length; i += 1) {
+        const dup = sorted[i];
+        if (!dup.lastUsedAt) {
+          dup.revokedAt = nowIso;
+          await persistMcpKeyToFirestore(req.firebaseIdToken, dup, false, 'usage');
+          revokedCount += 1;
+        }
+      }
+    }
+
+    if (revokedCount > 0) {
+      addAuditLog(
+        'mcp_keys_deduplicated',
+        `${revokedCount} chave(s) MCP duplicada(s) sem uso foram revogada(s).`,
+        user.id,
+      );
+      saveDb();
+    }
+    res.json({ revokedCount, dashboard: buildDashboardSnapshot(user, req) });
   });
 
   app.post('/api/mcp/demo-account', requireAuth, async (req: AuthedRequest, res) => {
@@ -4512,7 +4833,7 @@ async function bootstrapServer() {
       hasActiveKey: Boolean(activeKey),
       activeKeyLabel: activeKey?.label ?? null,
       linkedSocialAccounts: linkedSocial,
-      monthlyUsage: `${usage.currentMonthCount}/${getUserPlan(user).maxPostsPerMonth}`,
+      monthlyUsage: `${usage.currentMonthCount}/${getUserPlan(user).maxPostsPerMonth >= 99999 ? '∞' : getUserPlan(user).maxPostsPerMonth}`,
       checkedAt: new Date().toISOString(),
     });
   });
@@ -4576,6 +4897,53 @@ async function bootstrapServer() {
 
   app.get('/api/admin/overview', requireAdmin, (_req, res) => {
     res.json(buildAdminSnapshot());
+  });
+
+  app.post('/api/admin/errors/archive', requireAdmin, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const userMap = new Map(db.users.map((u) => [u.id, u]));
+    if (!db.archivedErrors) db.archivedErrors = [];
+    const postIdFilter = typeof req.body?.postId === 'string' ? req.body.postId.trim() : '';
+    const reason =
+      typeof req.body?.reason === 'string' && req.body.reason.trim()
+        ? req.body.reason.trim().slice(0, 140)
+        : 'Movido para histórico pelo Admin (registro preservado)';
+    const nowIso = new Date().toISOString();
+
+    let archivedCount = 0;
+    for (const p of db.posts) {
+      if (postIdFilter && p.id !== postIdFilter) continue;
+      if ((p.status === 'failed' || p.status === 'partial') && p.lastError) {
+        db.archivedErrors.unshift({
+          id: newId('archerr'),
+          postId: p.id,
+          userId: p.userId,
+          userEmail: userMap.get(p.userId)?.email ?? '—',
+          lastError: p.lastError,
+          retryCount: p.retryCount,
+          scheduledAt: p.scheduledAt,
+          archivedAt: nowIso,
+          reason,
+        });
+        // Preserve the post record itself, stop automatic retries, and clear active error banner
+        p.lastError = undefined;
+        p.nextRetryAt = undefined;
+        p.deadLetter = true;
+        archivedCount += 1;
+      }
+    }
+    if (db.archivedErrors.length > 200) {
+      db.archivedErrors = db.archivedErrors.slice(0, 200);
+    }
+    if (archivedCount > 0) {
+      addAuditLog(
+        'admin_errors_archived',
+        `${archivedCount} erro(s) da fila movido(s) para o histórico sem apagar registros.`,
+        req.user!.id,
+      );
+      saveDb();
+    }
+    res.json({ archivedCount, admin: buildAdminSnapshot() });
   });
 
   app.patch('/api/admin/plans/:id', requireAdmin, (req: AuthedRequest, res) => {
@@ -4764,6 +5132,22 @@ async function bootstrapServer() {
     res.json({ admin: buildAdminSnapshot() });
   });
 
+  app.post('/api/alerts/:id/dismiss', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const alert = (db.systemAlerts || []).find((a) => a.id === req.params.id && a.userId === user.id);
+    if (alert) {
+      alert.dismissedAt = new Date().toISOString();
+      saveDb();
+    }
+    res.json({ ok: true, dashboard: buildDashboardSnapshot(user, req) });
+  });
+
+  app.post('/api/admin/alerts/check-today', requireAdmin, async (_req, res) => {
+    const result = await runDailyPermissionAlertCheck(true);
+    res.json({ result, admin: buildAdminSnapshot() });
+  });
+
   app.get('/api/admin/ads/overview', requireAdmin, (_req, res) => {
     res.json(buildAdsAdminOverview());
   });
@@ -4794,6 +5178,100 @@ async function bootstrapServer() {
       return;
     }
     res.json({ admin: buildAdminSnapshot(), subscription: sub });
+  });
+
+  // ---- TikTok Creator Info (owner-only, no secret exposed) & Admin Config ----
+  app.get('/api/accounts/:id/tiktok-creator-info', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const db = getDb();
+    const account = db.accounts.find(
+      (a) => a.id === req.params.id && a.userId === user.id && a.provider === 'tiktok',
+    );
+    if (!account) {
+      res.status(404).json({ error: 'Conta TikTok não encontrada.' });
+      return;
+    }
+    const ttConfig = getEffectiveTikTokConfig(getCallbackUrl('tiktok', req));
+    const grantedScopes = Array.isArray(account.metaPermissions) ? account.metaPermissions : [];
+    const hasVideoPublishScope =
+      grantedScopes.length === 0 || grantedScopes.includes('video.publish');
+
+    if (account.mode !== 'oauth') {
+      res.json({
+        ok: true,
+        mode: 'demo',
+        tiktokConfig: ttConfig,
+        grantedScopes,
+        directPostAvailable: true,
+        creatorInfo: {
+          creatorAvatarUrl: account.avatarUrl,
+          creatorUsername: account.handle.replace(/^@/, ''),
+          creatorNickname: account.displayName,
+          privacyLevelOptions: ['PUBLIC_TO_EVERYONE', 'MUTUAL_FOLLOW_FRIENDS', 'FOLLOWER_OF_CREATOR', 'SELF_ONLY'],
+          commentDisabled: false,
+          duetDisabled: false,
+          stitchDisabled: false,
+          maxVideoPostDurationSec: 600,
+        },
+      });
+      return;
+    }
+
+    try {
+      const accessToken = decryptString(account.encryptedAccessToken);
+      const result = await fetchTikTokCreatorInfo(accessToken);
+      if (!result.ok) {
+        res.status(400).json({
+          ok: false,
+          errorCode: result.errorCode,
+          error: result.error,
+          tiktokConfig: ttConfig,
+          grantedScopes,
+          directPostAvailable: hasVideoPublishScope && result.errorCode !== 'scope_not_authorized',
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        mode: 'oauth',
+        tiktokConfig: ttConfig,
+        grantedScopes,
+        directPostAvailable: true,
+        creatorInfo: result.creatorInfo,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Erro ao consultar informações da conta TikTok.',
+        tiktokConfig: ttConfig,
+        grantedScopes,
+        directPostAvailable: false,
+      });
+    }
+  });
+
+  app.patch('/api/admin/tiktok-config', requireAdmin, (req: AuthedRequest, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const updated = updateTikTokSettings({
+      environment:
+        body.environment === 'production' || body.environment === 'sandbox'
+          ? body.environment
+          : undefined,
+      directPostEnabled:
+        typeof body.directPostEnabled === 'boolean' ? body.directPostEnabled : undefined,
+      auditApproved: typeof body.auditApproved === 'boolean' ? body.auditApproved : undefined,
+      defaultPublishMode:
+        body.defaultPublishMode === 'direct_post' || body.defaultPublishMode === 'upload_draft'
+          ? body.defaultPublishMode
+          : undefined,
+    });
+    addAuditLog(
+      'admin_tiktok_config',
+      `Configuração TikTok atualizada: env=${updated.environment}, directPost=${updated.directPostEnabled}, auditApproved=${updated.auditApproved}, scopes=${updated.requestedScopes.join(',')}.`,
+      req.user!.id,
+    );
+    saveDb();
+    res.json({ tiktokConfig: updated, admin: buildAdminSnapshot() });
   });
 
   // ---- Vite Middleware (dev) or Static Dist (prod) ----

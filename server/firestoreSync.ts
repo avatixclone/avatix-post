@@ -21,6 +21,7 @@ import {
   MEDIA_DIR,
   applyLifetimeAdminPrivileges,
   getDb,
+  getTikTokPostConfigFromMirror,
   getUserMediaDir,
   safeResolveInside,
   saveDb,
@@ -569,12 +570,21 @@ export async function ensureAndHydrateUserFromFirestoreWithMeta(
             (localUpdatedMs > fsUpdatedMs && (localPost.results?.length || 0) >= (fsPost.results?.length || 0));
 
           if (localIsFresher) {
+            if (!localPost.tiktokConfig) {
+              localPost.tiktokConfig = getTikTokPostConfigFromMirror(localPost.id);
+            }
             reconciledPosts.push(localPost);
             postsToSyncBack.push({ post: localPost, isNew: false });
             continue;
           }
         }
-        reconciledPosts.push(fsPost);
+        const preservedTikTok =
+          fsPost.tiktokConfig ||
+          localPost?.tiktokConfig ||
+          getTikTokPostConfigFromMirror(fsPost.id);
+        reconciledPosts.push(
+          preservedTikTok ? { ...fsPost, tiktokConfig: preservedTikTok } : fsPost,
+        );
       }
       for (const localPost of localPostsMap.values()) {
         if (!seenPostIds.has(localPost.id)) {
@@ -588,7 +598,44 @@ export async function ensureAndHydrateUserFromFirestoreWithMeta(
         .filter((h) => h.userId !== uid)
         .concat(hashtags.map(({ id, userId, name, tags }) => ({ id, userId, name, tags })));
       db.payments = db.payments.filter((p) => p.userId !== uid).concat(payments);
-      db.mcpKeys = db.mcpKeys.filter((k) => k.userId !== uid).concat(mcpKeys);
+
+      // Reconcile MCP keys instead of blindly overwriting so a deploy/stale read NEVER drops or un-revokes keys
+      const localMcpKeysMap = new Map(
+        db.mcpKeys.filter((k) => k.userId === uid).map((k) => [k.id, k]),
+      );
+      const seenMcpKeyIds = new Set<string>();
+      const reconciledMcpKeys: StoredMcpKey[] = [];
+      const mcpKeysToSyncBack: Array<{ key: StoredMcpKey; isNew: boolean }> = [];
+      for (const fsKey of mcpKeys) {
+        seenMcpKeyIds.add(fsKey.id);
+        const localKey = localMcpKeysMap.get(fsKey.id);
+        if (localKey) {
+          const mergedRevokedAt = localKey.revokedAt || fsKey.revokedAt;
+          const localUsedMs = localKey.lastUsedAt ? Date.parse(localKey.lastUsedAt) || 0 : 0;
+          const fsUsedMs = fsKey.lastUsedAt ? Date.parse(fsKey.lastUsedAt) || 0 : 0;
+          const mergedLastUsedAt = localUsedMs >= fsUsedMs ? localKey.lastUsedAt : fsKey.lastUsedAt;
+          const merged: StoredMcpKey = {
+            ...fsKey,
+            revokedAt: mergedRevokedAt,
+            lastUsedAt: mergedLastUsedAt,
+            allowAdsActions: localKey.allowAdsActions ?? fsKey.allowAdsActions,
+          };
+          reconciledMcpKeys.push(merged);
+          if ((localKey.revokedAt && !fsKey.revokedAt) || localUsedMs > fsUsedMs) {
+            mcpKeysToSyncBack.push({ key: merged, isNew: false });
+          }
+        } else {
+          reconciledMcpKeys.push(fsKey);
+        }
+      }
+      for (const localKey of localMcpKeysMap.values()) {
+        if (!seenMcpKeyIds.has(localKey.id)) {
+          reconciledMcpKeys.push(localKey);
+          mcpKeysToSyncBack.push({ key: localKey, isNew: true });
+        }
+      }
+      db.mcpKeys = db.mcpKeys.filter((k) => k.userId !== uid).concat(reconciledMcpKeys);
+
       db.mcpLogs = db.mcpLogs
         .filter((l) => l.userId !== uid)
         .concat(mcpLogs)
@@ -604,6 +651,9 @@ export async function ensureAndHydrateUserFromFirestoreWithMeta(
       }
       for (const acc of accountsToSyncBack) {
         void persistAccountToFirestore(idToken, acc, false).catch(() => undefined);
+      }
+      for (const item of mcpKeysToSyncBack) {
+        void persistMcpKeyToFirestore(idToken, item.key, item.isNew).catch(() => undefined);
       }
       for (const m of mediaToCleanupInFs) {
         void cleanupMediaOriginalInFirestore(idToken, m).catch(() => undefined);
@@ -949,15 +999,31 @@ export async function persistMcpKeyToFirestore(
   idToken: string | undefined,
   key: StoredMcpKey,
   isNew: boolean,
+  updateMode: 'all' | 'usage' | 'permissions' = 'all',
 ): Promise<void> {
   if (!idToken) return;
   const path = `users/${key.userId}/mcpKeys/${key.id}`;
   if (isNew) {
     await fsCreateDoc(idToken, path, buildMcpKeyDocPayload(key), ['createdAt', 'updatedAt']);
-  } else {
-    await fsUpdateDoc(idToken, path, {
+    return;
+  }
+  // firestore.rules validates updates in two distinct field groups:
+  // Group A: ['lastUsedAt', 'revokedAt', 'updatedAt']
+  // Group B: ['scopes', 'requireConfirmPublish', 'requireConfirmBatchDelete', 'updatedAt']
+  if (updateMode === 'all' || updateMode === 'usage') {
+    const usagePatch: Record<string, unknown> = {
       ...(key.lastUsedAt ? { lastUsedAt: key.lastUsedAt } : {}),
       ...(key.revokedAt ? { revokedAt: key.revokedAt } : {}),
+    };
+    if (Object.keys(usagePatch).length > 0) {
+      await fsUpdateDoc(idToken, path, usagePatch);
+    }
+  }
+  if (updateMode === 'all' || updateMode === 'permissions') {
+    await fsUpdateDoc(idToken, path, {
+      scopes: key.scopes.slice(0, 5),
+      requireConfirmPublish: Boolean(key.requireConfirmPublish),
+      requireConfirmBatchDelete: Boolean(key.requireConfirmBatchDelete),
     });
   }
 }

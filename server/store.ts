@@ -24,6 +24,11 @@ import type {
   SchedulerRunLog,
   SocialProvider,
   StorageSummary,
+  SystemAlertItem,
+  TikTokConfig,
+  TikTokDirectPostConfig,
+  TikTokEnvironment,
+  TikTokPublishMode,
   UploadLimits,
   UsageBreakdown,
 } from '../src/types.ts';
@@ -40,6 +45,8 @@ export const UPLOAD_CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB (8x below Cloud 
 export const MAX_VIDEO_DURATION_SEC = 900; // 15 minutes
 export const DEFAULT_MAX_FILES_PER_BATCH = 100;
 const DB_PATH = path.join(DATA_DIR, 'db.json');
+const MCP_KEYS_REGISTRY_PATH = path.join(DATA_DIR, 'mcp_keys_registry.json');
+const TIKTOK_POST_CONFIGS_PATH = path.join(DATA_DIR, 'tiktok_post_configs.json');
 
 export interface StoredUser extends PublicUser {
   passwordHash: string;
@@ -119,10 +126,13 @@ export interface StoredPost {
   retryCount: number;
   maxRetries: number;
   nextRetryAt?: string;
+  deadLetter?: boolean;
+  blockedByPermission?: boolean;
   lastError?: string;
   simulateError?: boolean;
   publishedAt?: string;
   results: PostResult[];
+  tiktokConfig?: TikTokDirectPostConfig;
   createdAt: string;
   updatedAt: string;
 }
@@ -155,6 +165,7 @@ export interface StoredMcpKey {
   lastUsedAt?: string;
   createdAt: string;
   revokedAt?: string;
+  expiresAt?: string;
 }
 
 export interface StoredAdsSubscription {
@@ -210,6 +221,26 @@ export interface Database {
   adsCampaigns?: AdsCampaign[];
   adsDailySeries?: Record<string, AdsDailyPoint[]>;
   adsAuditLogs?: AdsAuditEntry[];
+  archivedErrors?: Array<{
+    id: string;
+    postId: string;
+    userId: string;
+    userEmail: string;
+    lastError: string;
+    retryCount: number;
+    scheduledAt: string;
+    archivedAt: string;
+    reason: string;
+  }>;
+  systemAlerts?: SystemAlertItem[];
+  lastDailyAlertDateKey?: string;
+  lastDailyAlertRunAt?: string;
+  tiktokSettings?: {
+    environment: TikTokEnvironment;
+    directPostEnabled: boolean;
+    auditApproved: boolean;
+    defaultPublishMode: TikTokPublishMode;
+  };
 }
 
 const DEFAULT_PLANS: Plan[] = [
@@ -316,6 +347,7 @@ function createEmptyDb(): Database {
     adsCampaigns: [],
     adsDailySeries: {},
     adsAuditLogs: [],
+    systemAlerts: [],
   };
 }
 
@@ -353,6 +385,9 @@ export function getDb(): Database {
         cachedDb.adsDailySeries = {};
       }
       if (!Array.isArray(cachedDb.adsAuditLogs)) cachedDb.adsAuditLogs = [];
+      if (!Array.isArray(cachedDb.systemAlerts)) cachedDb.systemAlerts = [];
+      restoreMcpKeysFromRegistry(cachedDb);
+      restoreTikTokPostConfigs(cachedDb);
       let upgradedAdmin = false;
       for (const u of cachedDb.users) {
         if (applyLifetimeAdminPrivileges(u)) upgradedAdmin = true;
@@ -361,13 +396,167 @@ export function getDb(): Database {
       return cachedDb;
     } catch {
       cachedDb = createEmptyDb();
+      restoreMcpKeysFromRegistry(cachedDb);
+      restoreTikTokPostConfigs(cachedDb);
       saveDb();
       return cachedDb;
     }
   }
   cachedDb = createEmptyDb();
+  restoreMcpKeysFromRegistry(cachedDb);
+  restoreTikTokPostConfigs(cachedDb);
   saveDb();
   return cachedDb;
+}
+
+function restoreTikTokPostConfigs(db: Database): void {
+  try {
+    if (!fs.existsSync(TIKTOK_POST_CONFIGS_PATH)) return;
+    const raw = fs.readFileSync(TIKTOK_POST_CONFIGS_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, TikTokDirectPostConfig>;
+    if (!parsed || typeof parsed !== 'object') return;
+    for (const post of db.posts) {
+      if (!post.tiktokConfig && parsed[post.id]) {
+        post.tiktokConfig = parsed[post.id];
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+function syncTikTokPostConfigs(posts: StoredPost[]): void {
+  try {
+    const map: Record<string, TikTokDirectPostConfig> = {};
+    for (const post of posts) {
+      if (post.tiktokConfig) map[post.id] = post.tiktokConfig;
+    }
+    const tmp = `${TIKTOK_POST_CONFIGS_PATH}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(map, null, 2), 'utf8');
+    fs.renameSync(tmp, TIKTOK_POST_CONFIGS_PATH);
+  } catch {
+    // non-fatal
+  }
+}
+
+export function getTikTokPostConfigFromMirror(postId: string): TikTokDirectPostConfig | undefined {
+  try {
+    if (!fs.existsSync(TIKTOK_POST_CONFIGS_PATH)) return undefined;
+    const raw = fs.readFileSync(TIKTOK_POST_CONFIGS_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, TikTokDirectPostConfig>;
+    return parsed?.[postId];
+  } catch {
+    return undefined;
+  }
+}
+
+export function getEffectiveTikTokConfig(overrideRedirectUri?: string): TikTokConfig {
+  const db = getDb();
+  const saved = db.tiktokSettings;
+  const envDefault: TikTokEnvironment =
+    process.env.TIKTOK_ENV?.trim().toLowerCase() === 'production' ? 'production' : 'sandbox';
+  const directPostEnvDefault = process.env.TIKTOK_DIRECT_POST_ENABLED?.trim().toLowerCase() !== 'false';
+  const auditApprovedEnvDefault = process.env.TIKTOK_AUDIT_APPROVED?.trim().toLowerCase() === 'true';
+
+  const environment: TikTokEnvironment = saved?.environment || envDefault;
+  const directPostEnabled: boolean =
+    typeof saved?.directPostEnabled === 'boolean' ? saved.directPostEnabled : directPostEnvDefault;
+  const auditApproved: boolean =
+    typeof saved?.auditApproved === 'boolean' ? saved.auditApproved : auditApprovedEnvDefault;
+  const rawDefaultMode = saved?.defaultPublishMode || (directPostEnabled ? 'direct_post' : 'upload_draft');
+  const defaultPublishMode: TikTokPublishMode =
+    !directPostEnabled && rawDefaultMode === 'direct_post' ? 'upload_draft' : rawDefaultMode;
+
+  const requestedScopes = directPostEnabled
+    ? ['user.info.basic', 'video.upload', 'video.publish']
+    : ['user.info.basic', 'video.upload'];
+
+  const configured = Boolean(
+    process.env.TIKTOK_CLIENT_KEY?.trim() && process.env.TIKTOK_CLIENT_SECRET?.trim(),
+  );
+  const redirectUri =
+    overrideRedirectUri ||
+    process.env.TIKTOK_REDIRECT_URI?.trim() ||
+    `${resolveRuntimeBaseUrl()}/api/auth/tiktok/callback`;
+
+  return {
+    environment,
+    directPostEnabled,
+    auditApproved,
+    defaultPublishMode,
+    requestedScopes,
+    configured,
+    redirectUri,
+  };
+}
+
+export function updateTikTokSettings(patch: {
+  environment?: TikTokEnvironment;
+  directPostEnabled?: boolean;
+  auditApproved?: boolean;
+  defaultPublishMode?: TikTokPublishMode;
+}): TikTokConfig {
+  const db = getDb();
+  const current = getEffectiveTikTokConfig();
+  const environment: TikTokEnvironment =
+    patch.environment === 'production' || patch.environment === 'sandbox'
+      ? patch.environment
+      : current.environment;
+  const directPostEnabled =
+    typeof patch.directPostEnabled === 'boolean'
+      ? patch.directPostEnabled
+      : current.directPostEnabled;
+  const auditApproved =
+    typeof patch.auditApproved === 'boolean' ? patch.auditApproved : current.auditApproved;
+  const rawMode =
+    patch.defaultPublishMode === 'direct_post' || patch.defaultPublishMode === 'upload_draft'
+      ? patch.defaultPublishMode
+      : current.defaultPublishMode;
+  const defaultPublishMode: TikTokPublishMode =
+    !directPostEnabled && rawMode === 'direct_post' ? 'upload_draft' : rawMode;
+
+  db.tiktokSettings = {
+    environment,
+    directPostEnabled,
+    auditApproved,
+    defaultPublishMode,
+  };
+  saveDb();
+  return getEffectiveTikTokConfig();
+}
+
+function restoreMcpKeysFromRegistry(db: Database): void {
+  try {
+    if (!fs.existsSync(MCP_KEYS_REGISTRY_PATH)) return;
+    const raw = fs.readFileSync(MCP_KEYS_REGISTRY_PATH, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+    const byId = new Map<string, StoredMcpKey>(db.mcpKeys.map((k) => [k.id, k]));
+    let restored = 0;
+    for (const item of parsed as StoredMcpKey[]) {
+      if (!item || !item.id || !item.userId || !item.keyHash) continue;
+      if (!byId.has(item.id)) {
+        db.mcpKeys.push(item);
+        byId.set(item.id, item);
+        restored += 1;
+      }
+    }
+    if (restored > 0) {
+      saveDb();
+    }
+  } catch {
+    // Non-fatal: keep in-memory keys as-is
+  }
+}
+
+function syncMcpKeysToRegistry(mcpKeys: StoredMcpKey[]): void {
+  try {
+    const tmp = `${MCP_KEYS_REGISTRY_PATH}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(mcpKeys, null, 2), 'utf8');
+    fs.renameSync(tmp, MCP_KEYS_REGISTRY_PATH);
+  } catch {
+    // Non-fatal mirror write
+  }
 }
 
 export function rememberAppBaseUrl(candidateUrl?: string): void {
@@ -409,6 +598,27 @@ export function saveDb(): void {
   const tmpPath = `${DB_PATH}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(cachedDb, null, 2), 'utf8');
   fs.renameSync(tmpPath, DB_PATH);
+  syncMcpKeysToRegistry(cachedDb.mcpKeys || []);
+  syncTikTokPostConfigs(cachedDb.posts || []);
+}
+
+export function resetDbCacheForTest(): void {
+  cachedDb = null;
+}
+
+export function addSystemAlert(entry: Omit<SystemAlertItem, 'id' | 'createdAt'>): SystemAlertItem {
+  const db = getDb();
+  if (!Array.isArray(db.systemAlerts)) db.systemAlerts = [];
+  const full: SystemAlertItem = {
+    ...entry,
+    id: newId('alert'),
+    createdAt: new Date().toISOString(),
+  };
+  db.systemAlerts.unshift(full);
+  if (db.systemAlerts.length > 120) {
+    db.systemAlerts = db.systemAlerts.slice(0, 120);
+  }
+  return full;
 }
 
 export function safeResolveInside(baseDir: string, ...segments: string[]): string {
@@ -563,6 +773,8 @@ export function toPublicMcpKey(key: StoredMcpKey): PublicMcpKey {
     lastUsedAt: key.lastUsedAt,
     createdAt: key.createdAt,
     revokedAt: key.revokedAt,
+    expiresAt: key.expiresAt,
+    validityLabel: key.expiresAt ? `Expira em ${key.expiresAt}` : 'Sem expiração (só revoga manualmente)',
   };
 }
 
@@ -614,10 +826,13 @@ export function toPublicPost(post: StoredPost, mediaMap: Map<string, StoredMedia
     retryCount: post.retryCount,
     maxRetries: post.maxRetries,
     nextRetryAt: post.nextRetryAt,
+    deadLetter: post.deadLetter,
+    blockedByPermission: post.blockedByPermission,
     lastError: post.lastError,
     simulateError: post.simulateError,
     publishedAt: post.publishedAt,
     results: post.results,
+    ...(post.tiktokConfig ? { tiktokConfig: post.tiktokConfig } : {}),
     createdAt: post.createdAt,
     updatedAt: post.updatedAt,
   };

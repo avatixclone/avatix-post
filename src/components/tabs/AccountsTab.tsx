@@ -435,19 +435,6 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
     }
   };
 
-  const handleSimulateExpiry = async (id: string) => {
-    setError('');
-    try {
-      const res = await apiRequest<{ dashboard: DashboardSnapshot }>(
-        `/api/accounts/${id}/simulate-expiry`,
-        { method: 'POST', body: JSON.stringify({ expired: false }) },
-      );
-      onUpdate(res.dashboard);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erro ao simular expiração.');
-    }
-  };
-
   const handleDisconnect = async (id: string) => {
     setError('');
     setNotice('');
@@ -676,7 +663,15 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
           </div>
 
           <div className="grid gap-4 md:grid-cols-2">
-            {dashboard.accounts.map((acc) => {
+            {(() => {
+              let seenDrive = false;
+              return dashboard.accounts.filter((a) => {
+                if (a.provider !== 'google_drive' || a.status === 'revoked') return true;
+                if (seenDrive) return false;
+                seenDrive = true;
+                return true;
+              });
+            })().map((acc) => {
               const isWarn = acc.status === 'expiring_soon' || acc.status === 'expired';
               const isRefreshing = refreshingId === acc.id;
               const isMetaPageProvider = acc.provider === 'facebook' || acc.provider === 'instagram';
@@ -692,27 +687,80 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
                     acc.profileFetchError?.includes('Google Drive API'),
                 );
 
+              const metaDiagCode = acc.metaDiagnostic?.diagnosisCode;
+              const missingFbPerm =
+                acc.mode === 'oauth' &&
+                acc.provider === 'facebook' &&
+                Array.isArray(acc.metaPermissions) &&
+                acc.metaPermissions.length > 0 &&
+                !acc.metaPermissions.map((p) => p.toLowerCase()).includes('pages_manage_posts');
+              const missingIgPerm =
+                acc.mode === 'oauth' &&
+                acc.provider === 'instagram' &&
+                Array.isArray(acc.metaPermissions) &&
+                acc.metaPermissions.length > 0 &&
+                !acc.metaPermissions.map((p) => p.toLowerCase()).includes('instagram_content_publish');
+              const profileErrLower = String(acc.profileFetchError || '').toLowerCase();
+              const hasMetaError10Or190 =
+                profileErrLower.includes('(#10)') ||
+                profileErrLower.includes('erro 10') ||
+                profileErrLower.includes('(#190)') ||
+                profileErrLower.includes('erro 190') ||
+                profileErrLower.includes('session has expired');
+              const isPermissionBlocked =
+                !isDriveDisabled &&
+                (acc.status === 'revoked' ||
+                  acc.status === 'expired' ||
+                  missingFbPerm ||
+                  missingIgPerm ||
+                  hasMetaError10Or190 ||
+                  Boolean(
+                    metaDiagCode &&
+                      [
+                        'TOKEN_EXPIRED',
+                        'MISSING_PAGES_MANAGE_POSTS',
+                        'MISSING_IG_PUBLISH_PERMISSION',
+                        'NONE_AUTHORIZED',
+                        'PAGE_WITHOUT_INSTAGRAM',
+                        'DEV_MODE_OR_APP_REVIEW',
+                      ].includes(metaDiagCode),
+                  ));
+
               const recommended = acc.metaDiagnostic?.recommendedAction;
-              const diagButtonLabel =
-                recommended === 'reconnect_grant_permission'
-                  ? 'Reconectar concedendo permissão'
-                  : recommended === 'reconnect_oauth'
-                    ? 'Reconectar OAuth'
-                    : 'Reconectar escolhendo Página';
+              const isTikTokMissingPublish =
+                acc.provider === 'tiktok' &&
+                acc.mode === 'oauth' &&
+                Boolean(dashboard.tiktokConfig?.directPostEnabled) &&
+                Array.isArray(acc.metaPermissions) &&
+                acc.metaPermissions.length > 0 &&
+                !acc.metaPermissions.includes('video.publish');
+              const diagButtonLabel = isTikTokMissingPublish
+                ? 'Revincular (liberar video.publish)'
+                : isPermissionBlocked
+                  ? 'Revincular'
+                  : recommended === 'reconnect_grant_permission'
+                    ? 'Revincular concedendo permissão'
+                    : recommended === 'reconnect_oauth'
+                      ? 'Revincular OAuth'
+                      : 'Revincular escolhendo Página';
               const showReconnectButton =
                 acc.mode === 'oauth' &&
-                isMetaPageProvider &&
-                (needsMetaPageReconnect ||
-                  recommended === 'reconnect_choose_page' ||
-                  recommended === 'reconnect_grant_permission' ||
-                  recommended === 'reconnect_oauth');
+                (isPermissionBlocked ||
+                  isTikTokMissingPublish ||
+                  (isMetaPageProvider &&
+                    (needsMetaPageReconnect ||
+                      recommended === 'reconnect_choose_page' ||
+                      recommended === 'reconnect_grant_permission' ||
+                      recommended === 'reconnect_oauth')));
               const isDiagOpen = Boolean(expandedDiagIds[acc.id]);
               const isTestingDiag = testingDiagId === acc.id;
 
               return (
                 <article
                   key={acc.id}
-                  className="rounded-2xl border border-[#E4DFEE] bg-white p-5"
+                  className={`rounded-2xl border bg-white p-5 ${
+                    isPermissionBlocked ? 'border-red-300' : 'border-[#E4DFEE]'
+                  }`}
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0 flex-1">
@@ -726,23 +774,27 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
                       />
                     </div>
                     <span
-                      className={`shrink-0 text-xs font-semibold ${
+                      className={`shrink-0 text-right text-xs font-semibold ${
                         isDriveDisabled
                           ? 'text-[#584E6E]'
-                          : isWarn || needsMetaPageReconnect
-                            ? 'text-amber-700'
-                            : 'text-[#15803D]'
+                          : isPermissionBlocked
+                            ? 'text-red-700'
+                            : isWarn || needsMetaPageReconnect
+                              ? 'text-amber-700'
+                              : 'text-[#15803D]'
                       }`}
                     >
                       {isDriveDisabled
                         ? 'Drive não ativado'
-                        : acc.status === 'expired'
-                          ? 'Token expirado'
+                        : isPermissionBlocked
+                          ? 'Bloqueada — revincular'
                           : acc.status === 'expiring_soon'
-                            ? 'Expira em breve'
-                            : acc.mode === 'demo'
-                              ? 'Ativa (demo)'
-                              : 'Ativa (OAuth)'}
+                            ? 'Atenção · expira em breve'
+                            : needsMetaPageReconnect
+                              ? 'Atenção · escolher Página'
+                              : acc.mode === 'demo'
+                                ? 'Saudável (demo)'
+                                : 'Saudável (OAuth)'}
                     </span>
                   </div>
 
@@ -770,21 +822,59 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
                       Tarefas na Página: {acc.metaTasks.join(', ')}
                     </p>
                   )}
-
-                  {acc.profileFetchError && (
-                    <div
-                      className={`mt-2 flex items-start gap-2 rounded-lg px-3 py-2 text-xs ${
-                        isDriveDisabled
-                          ? 'bg-[#F4F2F8] text-[#584E6E]'
-                          : 'bg-amber-50 text-amber-800'
-                      }`}
-                    >
-                      {isDriveDisabled ? (
-                        <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#5B21B6]" />
-                      ) : (
-                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  {acc.provider === 'tiktok' && acc.mode === 'oauth' && (
+                    <div className="mt-2 space-y-1 rounded-lg border border-[#E4DFEE] bg-[#FAFAFA] px-3 py-2 text-[11px]">
+                      <p className="font-semibold text-[#140B24]">
+                        {Array.isArray(acc.metaPermissions) && acc.metaPermissions.includes('video.publish')
+                          ? 'Direct Post autorizado (video.publish) + Upload/rascunho (video.upload)'
+                          : Array.isArray(acc.metaPermissions) && acc.metaPermissions.length > 0
+                            ? 'Apenas Upload/rascunho autorizado (falta video.publish)'
+                            : `Escopos configurados: ${(dashboard.tiktokConfig?.requestedScopes || ['user.info.basic', 'video.upload', 'video.publish']).join(', ')}`}
+                      </p>
+                      {acc.metaPermissions && acc.metaPermissions.length > 0 && (
+                        <p className="font-mono text-[#5B21B6]">
+                          Escopos concedidos: {acc.metaPermissions.join(', ')}
+                        </p>
                       )}
+                      {!dashboard.tiktokConfig?.auditApproved && (
+                        <p className="text-amber-800">
+                          Pré-auditoria TikTok: visualização pode ficar restrita (ex.: privado/SELF_ONLY) e com limites até aprovação final.
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {isDriveDisabled ? (
+                    <div className="mt-2 rounded-lg border border-[#D8CEF0] bg-[#F4F2F8] px-3 py-2.5 text-xs text-[#1B1429]">
+                      <p className="flex items-center gap-1.5 font-semibold text-[#5B21B6]">
+                        <Info className="h-3.5 w-3.5 shrink-0" />
+                        Como ativar a Google Drive API no Google Cloud (opcional):
+                      </p>
+                      <ol className="mt-1.5 list-decimal space-y-0.5 pl-4 text-[11px] text-[#584E6E]">
+                        <li>Abra o Google Cloud Console do projeto OAuth do Avatix Post.</li>
+                        <li>Acesse APIs e Serviços &gt; Biblioteca e busque &ldquo;Google Drive API&rdquo;.</li>
+                        <li>Clique em Ativar e depois clique em &ldquo;Atualizar conta&rdquo; abaixo.</li>
+                      </ol>
+                    </div>
+                  ) : acc.profileFetchError ? (
+                    <div className="mt-2 flex items-start gap-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                       <span>{acc.profileFetchError}</span>
+                    </div>
+                  ) : null}
+
+                  {acc.provider === 'facebook' && acc.metaDiagnostic?.recommendedAction === 'choose_pages' && (
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#D8CEF0] bg-[#F4F2F8] px-3 py-2 text-xs text-[#140B24]">
+                      <span>
+                        <strong>{acc.metaDiagnostic.totalUniquePages} Páginas autorizadas.</strong> Confirme qual Página usar neste card sem misturar escopos com outros clientes.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleRunMetaDiagnostic(acc.id)}
+                        className="font-semibold text-[#5B21B6] underline"
+                      >
+                        Selecionar Página
+                      </button>
                     </div>
                   )}
 
@@ -937,13 +1027,6 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleSimulateExpiry(acc.id)}
-                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E4DFEE] px-3 text-xs font-semibold text-[#584E6E] hover:bg-[#F4F2F8]"
-                    >
-                      Testar aviso de expiração
-                    </button>
-                    <button
-                      type="button"
                       onClick={() => void handleDisconnect(acc.id)}
                       className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-red-200 px-3 text-xs font-semibold text-red-700 hover:bg-red-50"
                     >
@@ -974,15 +1057,38 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({ dashboard, onUpdate })
                   <h4 className="text-base font-bold text-[#140B24]">{meta.name}</h4>
                   <p className="mt-1 text-xs leading-relaxed text-[#584E6E]">{meta.approvalNote}</p>
                   <p className="mt-2 font-mono text-xs text-[#5B21B6]">
-                    {info.configured ? 'OAuth oficial configurado' : 'Modo demonstração ativo'}
+                    {key === 'tiktok'
+                      ? (() => {
+                          const tt = dashboard.tiktokConfig;
+                          if (!tt || !tt.configured) {
+                            return 'Modo demonstração ativo';
+                          }
+                          const envLabel = tt.environment === 'production' ? 'Production' : 'Sandbox';
+                          if (tt.directPostEnabled) {
+                            return `Direct Post habilitado (${envLabel}) · escopos: ${tt.requestedScopes.join(', ')}`;
+                          }
+                          return `Upload/rascunho (${envLabel}) · escopos: ${tt.requestedScopes.join(', ')}`;
+                        })()
+                      : info.configured
+                        ? 'OAuth oficial configurado'
+                        : 'Modo demonstração ativo'}
                   </p>
+                  {key === 'tiktok' && dashboard.tiktokConfig?.configured && !dashboard.tiktokConfig.auditApproved && (
+                    <p className="mt-1.5 text-[11px] leading-snug text-amber-800">
+                      Pré-auditoria: o TikTok pode restringir a visualização (ex.: privado) e aplicar limites até a aprovação.
+                    </p>
+                  )}
                 </div>
                 <button
                   type="button"
                   onClick={() => void startConnectFlow(key)}
                   className="mt-4 min-h-[44px] w-full rounded-xl bg-[#5B21B6] px-4 py-2 text-sm font-semibold text-white hover:bg-[#4C1D95]"
                 >
-                  Vincular {meta.shortName}
+                  {key === 'tiktok'
+                    ? dashboard.tiktokConfig?.directPostEnabled
+                      ? `Autorizar TikTok (Direct Post · ${dashboard.tiktokConfig.environment === 'production' ? 'Production' : 'Sandbox'})`
+                      : `Autorizar TikTok (rascunho · ${dashboard.tiktokConfig?.environment === 'production' ? 'Production' : 'Sandbox'})`
+                    : `Vincular ${meta.shortName}`}
                 </button>
               </div>
             );

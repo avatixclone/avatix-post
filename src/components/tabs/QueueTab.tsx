@@ -18,6 +18,7 @@ import {
   type PostResult,
   type PostStatus,
   type PublicPost,
+  type TikTokDirectPostConfig,
 } from '../../types';
 import {
   apiRequest,
@@ -28,10 +29,13 @@ import {
 } from '../../lib/api';
 import { formatSpDayKey, formatSpDayLabel } from '../../lib/accountGroups';
 import { AccountBadge, formatAccountTypeLabel } from '../AccountBadge';
+import { buildNetworkCaptionPreview, validateAndNormalizeHashtags } from '../../lib/captionUtils';
+import { TikTokConfirmModal } from '../TikTokConfirmModal';
 
 interface QueueTabProps {
   dashboard: DashboardSnapshot;
   onUpdate: (snap: DashboardSnapshot) => void;
+  onGoToAccounts?: () => void;
 }
 
 const STATUS_LABELS: Record<PostStatus, { label: string; color: string }> = {
@@ -40,15 +44,16 @@ const STATUS_LABELS: Record<PostStatus, { label: string; color: string }> = {
   paused: { label: 'Pausado', color: 'text-amber-700' },
   publishing: { label: 'Publicando', color: 'text-[#5B21B6]' },
   published: { label: 'Publicado', color: 'text-[#15803D]' },
-  partial: { label: 'Sucesso parcial', color: 'text-amber-700' },
-  failed: { label: 'Erro (preservado)', color: 'text-red-700' },
+  partial: { label: 'Parcial', color: 'text-amber-700' },
+  failed: { label: 'Erro', color: 'text-red-700' },
 };
 
-export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
-  const [filter, setFilter] = useState<'all' | 'scheduled' | 'published' | 'partial' | 'failed'>('all');
+export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate, onGoToAccounts }) => {
+  const [filter, setFilter] = useState<'all' | 'scheduled' | 'published' | 'failed'>('all');
   const [viewMode, setViewMode] = useState<'grouped' | 'timeline'>('timeline');
   const [editingPost, setEditingPost] = useState<PublicPost | null>(null);
   const [editCaption, setEditCaption] = useState('');
+  const [editHashtags, setEditHashtags] = useState('');
   const [editNetworkCaptions, setEditNetworkCaptions] = useState<Record<string, string>>({});
   const [editScheduledAt, setEditScheduledAt] = useState('');
   const [editAi, setEditAi] = useState(false);
@@ -56,17 +61,23 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
   const [retryingKey, setRetryingKey] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [tiktokConfirmPost, setTikTokConfirmPost] = useState<{
+    post: PublicPost;
+    accountId: string;
+  } | null>(null);
 
   const filtered = dashboard.posts.filter((p) => {
     if (filter === 'all') return true;
-    if (filter === 'scheduled') return p.status === 'scheduled' || p.status === 'paused' || p.status === 'draft';
-    if (filter === 'failed') return p.status === 'failed' || p.status === 'partial';
+    if (filter === 'scheduled') return p.status === 'scheduled' || p.status === 'paused' || p.status === 'draft' || p.status === 'publishing';
+    if (filter === 'failed') return p.status === 'failed' || p.status === 'partial' || Boolean(p.blockedByPermission);
     return p.status === filter;
   });
 
   const openEdit = (post: PublicPost) => {
+    if (post.status === 'published') return;
     setEditingPost(post);
     setEditCaption(post.baseCaption);
+    setEditHashtags((post.hashtags || []).join(' '));
     setEditNetworkCaptions({ ...post.networkCaptions });
     setEditScheduledAt(toSaoPauloDateTimeLocal(post.scheduledAt));
     setEditAi(post.aiGenerated);
@@ -78,10 +89,12 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
     setError('');
     setBusyId(editingPost.id);
     try {
-      const res = await apiRequest<{ dashboard: DashboardSnapshot }>(`/api/posts/${editingPost.id}`, {
+      const tagCheck = validateAndNormalizeHashtags(editHashtags);
+      const res = await apiRequest<{ hashtagWarnings?: string[]; dashboard: DashboardSnapshot }>(`/api/posts/${editingPost.id}`, {
         method: 'PATCH',
         body: JSON.stringify({
           baseCaption: editCaption,
+          hashtags: tagCheck.normalized,
           networkCaptions: editNetworkCaptions,
           scheduledAt: fromSaoPauloDateTimeLocal(editScheduledAt),
           aiGenerated: editAi,
@@ -89,7 +102,11 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
       });
       onUpdate(res.dashboard);
       setEditingPost(null);
-      setNotice('Alterações salvas (horário de Brasília).');
+      const warnSuffix =
+        res.hashtagWarnings && res.hashtagWarnings.length > 0
+          ? ` ${res.hashtagWarnings.join(' ')}`
+          : '';
+      setNotice(`Alterações salvas (horário de Brasília).${warnSuffix}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao atualizar post.');
     } finally {
@@ -145,7 +162,11 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
     }
   };
 
-  const handlePublishNow = async (post: PublicPost, simulateError: boolean) => {
+  const executePublishNow = async (
+    post: PublicPost,
+    simulateError: boolean,
+    tiktokConfig?: TikTokDirectPostConfig,
+  ) => {
     setError('');
     setNotice('');
     setBusyId(post.id);
@@ -154,15 +175,23 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
         `/api/posts/${post.id}/publish-now`,
         {
           method: 'POST',
-          body: JSON.stringify({ simulateError }),
+          body: JSON.stringify({
+            simulateError,
+            ...(tiktokConfig ? { tiktokConfig } : {}),
+          }),
         },
       );
       onUpdate(res.dashboard);
       if (simulateError) {
         setNotice('Erro simulado executado: o post e o arquivo original foram preservados.');
       } else if (res.post.status === 'published') {
+        const hasRestrictedTikTok = res.post.results.some(
+          (r) => r.provider === 'tiktok' && (r.tiktokStatus === 'private_restricted' || r.tiktokStatus === 'draft_sent' || r.tiktokStatus === 'publishing'),
+        );
         setNotice(
-          'Todas as redes publicaram! O arquivo original criptografado foi excluído e apenas a miniatura permaneceu.',
+          hasRestrictedTikTok
+            ? 'Envio concluído! Confira o status individual do TikTok (rascunho, processando ou privado/restrito).'
+            : 'Todas as redes publicaram! O arquivo original criptografado foi excluído e apenas a miniatura permaneceu.',
         );
       } else if (res.post.status === 'partial') {
         const okCount = res.post.results.filter((r) => r.status === 'published').length;
@@ -177,6 +206,26 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
     } finally {
       setBusyId(null);
     }
+  };
+
+  const handlePublishNow = async (post: PublicPost, simulateError: boolean) => {
+    if (!simulateError) {
+      const ttAcc = dashboard.accounts.find(
+        (a) =>
+          post.accountIds.includes(a.id) &&
+          a.provider === 'tiktok' &&
+          a.mode === 'oauth',
+      );
+      const alreadyConfirmed = Boolean(
+        post.tiktokConfig?.mode === 'upload_draft' ||
+          (post.tiktokConfig?.confirmedByOwner && post.tiktokConfig?.privacyLevel),
+      );
+      if (ttAcc && !alreadyConfirmed) {
+        setTikTokConfirmPost({ post, accountId: ttAcc.id });
+        return;
+      }
+    }
+    await executePublishNow(post, simulateError);
   };
 
   const handleRetryNetwork = async (postId: string, accountId?: string) => {
@@ -304,8 +353,7 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
               { id: 'all', label: 'Todos' },
               { id: 'scheduled', label: 'Agendados' },
               { id: 'published', label: 'Publicados' },
-              { id: 'partial', label: 'Parciais' },
-              { id: 'failed', label: 'Erros e parciais' },
+              { id: 'failed', label: 'Erros' },
             ].map((tab) => (
               <button
                 key={tab.id}
@@ -379,7 +427,15 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
             const failedRows = rows.filter((r) => r.status === 'failed');
             const overdueMin = Math.floor((Date.now() - Date.parse(post.scheduledAt)) / 60_000);
             const isOverdueWaiting =
-              (post.status === 'scheduled' || post.status === 'partial') && overdueMin >= 2;
+              !post.deadLetter &&
+              ((post.status === 'scheduled' && post.accountIds.length > 0 && overdueMin >= 2) ||
+                ((post.status === 'partial' || post.status === 'failed') &&
+                  Boolean(post.nextRetryAt) &&
+                  Date.parse(post.nextRetryAt || '') <= Date.now()));
+            const publishedBeforeScheduled =
+              post.status === 'published' &&
+              post.publishedAt &&
+              Math.abs(Date.parse(post.publishedAt) - Date.parse(post.scheduledAt)) >= 60_000;
 
             return (
               <article
@@ -388,7 +444,7 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
               >
                 <div className="flex flex-col gap-4 sm:flex-row">
                   <div className="relative h-28 w-full shrink-0 overflow-hidden rounded-xl bg-[#140B24] sm:h-28 sm:w-36">
-                    {post.media ? (
+                    {post.media?.thumbUrl ? (
                       <img
                         src={post.media.thumbUrl}
                         alt={post.media.filename}
@@ -396,8 +452,11 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
                         className="h-full w-full object-cover"
                       />
                     ) : (
-                      <div className="flex h-full items-center justify-center text-xs text-white/70">
-                        Sem miniatura
+                      <div className="flex h-full flex-col items-center justify-center px-2 text-center text-[11px] text-white/80">
+                        <span className="font-mono font-bold text-[#A3E635]">MÍDIA</span>
+                        <span className="mt-1 line-clamp-2 break-all text-white/75">
+                          {post.media?.filename || post.mediaId}
+                        </span>
                       </div>
                     )}
                   </div>
@@ -405,15 +464,26 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
-                        <span className={st.color}>
-                          {post.status === 'partial'
-                            ? `Sucesso parcial (${publishedCount}/${rows.length})`
-                            : st.label}
+                        <span className={post.blockedByPermission ? 'text-red-700' : st.color}>
+                          {post.blockedByPermission
+                            ? 'Bloqueado (permissão)'
+                            : post.status === 'partial'
+                              ? `Parcial (${publishedCount}/${rows.length})`
+                              : post.deadLetter
+                                ? 'Erro definitivo'
+                                : st.label}
                         </span>
                         <span className="text-[#C9BEE0]" aria-hidden="true">·</span>
                         <span className="font-mono text-[#584E6E] tabular-nums">
-                          {formatDateTimePtBr(post.scheduledAt)}
+                          {post.status === 'published' && post.publishedAt
+                            ? `Publicado em ${formatDateTimePtBr(post.publishedAt)}`
+                            : formatDateTimePtBr(post.scheduledAt)}
                         </span>
+                        {publishedBeforeScheduled && (
+                          <span className="font-mono text-[11px] font-normal text-[#584E6E] tabular-nums">
+                            (agendado: {formatDateTimePtBr(post.scheduledAt)})
+                          </span>
+                        )}
                         {post.aiGenerated && (
                           <>
                             <span className="text-[#C9BEE0]" aria-hidden="true">·</span>
@@ -447,12 +517,67 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
                       </div>
                     )}
 
+                    {post.accountIds.length === 0 && post.status !== 'published' && (
+                      <div className="mt-2.5 flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-700" />
+                        <span>Sem conta vinculada — este post não será disparado até vincular uma conta.</span>
+                      </div>
+                    )}
+
+                    {post.blockedByPermission && (
+                      <div className="mt-3 flex flex-wrap items-start justify-between gap-3 rounded-xl border border-red-300 bg-red-50 px-3 py-2.5 text-xs text-red-950">
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-700" />
+                          <div>
+                            <p className="font-bold">Post BLOQUEADO antes do envio por falta de permissão/token Meta.</p>
+                            <p className="mt-0.5">
+                              {post.lastError || 'Revincule a conta afetada em Contas para liberar sem duplicar este agendamento.'}
+                            </p>
+                          </div>
+                        </div>
+                        {onGoToAccounts && (
+                          <button
+                            type="button"
+                            onClick={onGoToAccounts}
+                            className="inline-flex min-h-[34px] shrink-0 items-center rounded-lg bg-[#5B21B6] px-3 text-xs font-bold text-white hover:bg-[#4C1D95]"
+                          >
+                            Revincular em Contas
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {post.deadLetter && !post.blockedByPermission && (
+                      <div className="mt-3 flex flex-wrap items-start justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-900">
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-700" />
+                          <div>
+                            <p className="font-bold">
+                              Tentativas automáticas encerradas após {post.retryCount}/{post.maxRetries || 3} tentativas.
+                            </p>
+                            <p className="mt-0.5">
+                              {post.lastError || 'Erro definitivo registrado. O agendador parou de tentar para evitar loop.'}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handlePublishNow(post, false)}
+                          className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-lg bg-[#5B21B6] px-3 text-xs font-bold text-white hover:bg-[#4C1D95] disabled:opacity-60"
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                          Tentar novamente
+                        </button>
+                      </div>
+                    )}
+
                     {post.status === 'partial' && (
                       <div className="mt-3 flex items-start gap-2 rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-900">
                         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
                         <div>
                           <p className="font-semibold">
-                            {publishedCount} de {rows.length} rede(s) publicada(s) com sucesso.
+                            Parcial: {publishedCount} de {rows.length} rede(s) publicada(s) com sucesso.
                           </p>
                           <p className="mt-0.5">
                             {post.media?.hasOriginalFile
@@ -463,12 +588,16 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
                       </div>
                     )}
 
-                    {post.status === 'failed' && post.lastError && rows.length === 0 && (
+                    {post.status === 'failed' && !post.deadLetter && post.lastError && rows.length === 0 && (
                       <div className="mt-3 flex items-start gap-2 rounded-xl bg-red-50 px-3 py-2 text-xs text-red-800">
                         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                         <div>
                           <p className="font-semibold">Tentativa {post.retryCount}: {post.lastError}</p>
-                          <p className="mt-0.5">Post e arquivo original continuam seguros.</p>
+                          <p className="mt-0.5">
+                            {post.nextRetryAt
+                              ? `Nova tentativa automática às ${formatTimeOnlyPtBr(post.nextRetryAt)}.`
+                              : 'Post e arquivo original continuam seguros.'}
+                          </p>
                         </div>
                       </div>
                     )}
@@ -522,9 +651,20 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
                                 {r.status === 'published' && r.externalPostId && (
                                   <p className="mt-1 font-mono text-[11px] text-[#584E6E]">
                                     ID: {r.externalPostId}
+                                    {r.provider === 'tiktok' && r.tiktokMode
+                                      ? ` · ${r.tiktokMode === 'direct_post' ? 'Direct Post' : 'Rascunho'}`
+                                      : ''}
+                                    {r.provider === 'tiktok' && r.tiktokPrivacyLevel
+                                      ? ` · ${r.tiktokPrivacyLevel}`
+                                      : ''}
                                     {r.metrics
                                       ? ` · ${r.metrics.views} views · ${r.metrics.likes} curtidas`
                                       : ''}
+                                  </p>
+                                )}
+                                {r.provider === 'tiktok' && r.status === 'failed' && r.tiktokPublishId && (
+                                  <p className="mt-0.5 font-mono text-[10px] text-[#584E6E]">
+                                    publish_id: {r.tiktokPublishId}
                                   </p>
                                 )}
                               </div>
@@ -532,10 +672,27 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
                               <div className="flex shrink-0 flex-wrap items-center gap-2">
                                 {r.status === 'published' && (
                                   <>
-                                    <span className="inline-flex items-center gap-1 rounded-lg bg-[#F0FDF4] px-2.5 py-1 text-xs font-semibold text-[#15803D]">
-                                      <CheckCircle2 className="h-3.5 w-3.5" />
-                                      Publicado
-                                    </span>
+                                    {r.provider === 'tiktok' && r.tiktokStatus === 'draft_sent' ? (
+                                      <span className="inline-flex items-center gap-1 rounded-lg bg-[#F4F2F8] px-2.5 py-1 text-xs font-semibold text-[#5B21B6]">
+                                        <CheckCircle2 className="h-3.5 w-3.5" />
+                                        Rascunho enviado
+                                      </span>
+                                    ) : r.provider === 'tiktok' && r.tiktokStatus === 'publishing' ? (
+                                      <span className="inline-flex items-center gap-1 rounded-lg bg-[#F4F2F8] px-2.5 py-1 text-xs font-semibold text-[#5B21B6]">
+                                        <Clock className="h-3.5 w-3.5" />
+                                        Publicando
+                                      </span>
+                                    ) : r.provider === 'tiktok' && r.tiktokStatus === 'private_restricted' ? (
+                                      <span className="inline-flex items-center gap-1 rounded-lg bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-800">
+                                        <AlertTriangle className="h-3.5 w-3.5" />
+                                        Privado/restrito
+                                      </span>
+                                    ) : (
+                                      <span className="inline-flex items-center gap-1 rounded-lg bg-[#F0FDF4] px-2.5 py-1 text-xs font-semibold text-[#15803D]">
+                                        <CheckCircle2 className="h-3.5 w-3.5" />
+                                        Publicado
+                                      </span>
+                                    )}
                                     {r.publicUrl && (
                                       <a
                                         href={r.publicUrl}
@@ -609,18 +766,6 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
                             </button>
                           )}
 
-                          {post.status !== 'partial' && (
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => void handlePublishNow(post, true)}
-                              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 text-xs font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-60"
-                            >
-                              <AlertTriangle className="h-3.5 w-3.5" />
-                              Simular erro
-                            </button>
-                          )}
-
                           {post.status === 'partial' && post.media?.hasOriginalFile && (
                             <button
                               type="button"
@@ -653,35 +798,48 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
                         </>
                       )}
 
-                      <button
-                        type="button"
-                        onClick={() => openEdit(post)}
-                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E4DFEE] px-3 text-xs font-semibold text-[#140B24] hover:bg-[#F4F2F8]"
-                      >
-                        <Edit3 className="h-3.5 w-3.5" />
-                        Editar
-                      </button>
+                      {post.status !== 'published' && (
+                        <button
+                          type="button"
+                          onClick={() => openEdit(post)}
+                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E4DFEE] px-3 text-xs font-semibold text-[#140B24] hover:bg-[#F4F2F8]"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                          Editar
+                        </button>
+                      )}
 
                       <button
                         type="button"
-                        disabled={isBusy}
+                        disabled={isBusy || post.accountIds.length === 0}
                         onClick={() => void handleDuplicate(post.id)}
-                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E4DFEE] px-3 text-xs font-semibold text-[#140B24] hover:bg-[#F4F2F8]"
+                        title={
+                          post.accountIds.length === 0
+                            ? 'Vincule uma conta antes de duplicar'
+                            : 'Duplicar para o dia seguinte'
+                        }
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E4DFEE] px-3 text-xs font-semibold text-[#140B24] hover:bg-[#F4F2F8] disabled:opacity-50"
                       >
                         <Copy className="h-3.5 w-3.5" />
                         Duplicar
                       </button>
 
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleDelete(post.id)}
-                        aria-label="Excluir post"
-                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-red-200 px-3 text-xs font-semibold text-red-700 hover:bg-red-50"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        Excluir
-                      </button>
+                      {post.status !== 'published' ? (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleDelete(post.id)}
+                          aria-label="Excluir post"
+                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-red-200 px-3 text-xs font-semibold text-red-700 hover:bg-red-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Excluir
+                        </button>
+                      ) : (
+                        <span className="ml-auto font-mono text-[11px] text-[#584E6E]">
+                          Histórico protegido
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -798,6 +956,66 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
                 </div>
               )}
 
+              <div>
+                <label className="block text-xs font-semibold text-[#584E6E]">Hashtags (sempre com #)</label>
+                <input
+                  type="text"
+                  value={editHashtags}
+                  onChange={(e) => setEditHashtags(e.target.value)}
+                  placeholder="#AvatixImagine #VideoComIA"
+                  className="mt-1 w-full rounded-xl border border-[#E4DFEE] px-3 py-2 text-xs"
+                />
+                {(() => {
+                  const hc = validateAndNormalizeHashtags(editHashtags);
+                  if (hc.autoFixed.length === 0) return null;
+                  return (
+                    <p className="mt-1 rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+                      {hc.warnings.join(' ')}
+                    </p>
+                  );
+                })()}
+              </div>
+
+              {editingPost.accountIds.length > 0 && (
+                <div className="space-y-2 border-t border-[#E4DFEE] pt-3">
+                  <p className="text-xs font-semibold text-[#584E6E]">
+                    Prévia final por rede (como será enviada)
+                  </p>
+                  <div className="max-h-48 space-y-2 overflow-y-auto">
+                    {editingPost.accountIds.map((id) => {
+                      const acc = accountById.get(id);
+                      if (!acc) return null;
+                      const preview = buildNetworkCaptionPreview({
+                        baseCaption: editCaption,
+                        networkCaptions: editNetworkCaptions,
+                        hashtags: editHashtags,
+                        provider: acc.provider,
+                        accountId: acc.id,
+                      });
+                      return (
+                        <div key={`prev-${id}`} className="rounded-xl border border-[#E4DFEE] bg-[#FAFAFA] p-2.5 text-xs">
+                          <div className="flex items-center justify-between gap-2 font-semibold text-[#140B24]">
+                            <span>
+                              {PROVIDER_META[acc.provider].shortName} · {acc.handle}
+                            </span>
+                            <span
+                              className={`font-mono text-[11px] tabular-nums ${
+                                preview.wasTruncated ? 'text-amber-700' : 'text-[#584E6E]'
+                              }`}
+                            >
+                              {preview.charCount}/{preview.limit}
+                            </span>
+                          </div>
+                          <p className="mt-1 whitespace-pre-wrap break-words text-[#1B1429]">
+                            {preview.text || <em className="text-[#584E6E]">Sem legenda</em>}
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               <label className="flex items-center gap-2 text-sm">
                 <input
                   type="checkbox"
@@ -828,6 +1046,29 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate }) => {
           </form>
         </div>
       )}
+
+      {tiktokConfirmPost && (() => {
+        const ttAccount = dashboard.accounts.find((a) => a.id === tiktokConfirmPost.accountId);
+        if (!ttAccount) return null;
+        return (
+          <TikTokConfirmModal
+            open
+            account={ttAccount}
+            tiktokConfig={dashboard.tiktokConfig}
+            initialCaption={tiktokConfirmPost.post.baseCaption || ''}
+            initialAiGenerated={Boolean(tiktokConfirmPost.post.aiGenerated)}
+            videoDurationSec={tiktokConfirmPost.post.media?.durationSec}
+            existingConfig={tiktokConfirmPost.post.tiktokConfig}
+            confirmButtonLabel="Confirmar e publicar"
+            onCancel={() => setTikTokConfirmPost(null)}
+            onConfirm={(cfg) => {
+              const targetPost = tiktokConfirmPost.post;
+              setTikTokConfirmPost(null);
+              void executePublishNow(targetPost, false, cfg);
+            }}
+          />
+        );
+      })()}
     </div>
   );
 };

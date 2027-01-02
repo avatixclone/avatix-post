@@ -9,6 +9,7 @@ import {
   type McpScope,
   type SocialProvider,
 } from '../src/types.ts';
+import { validateAndNormalizeHashtags } from '../src/lib/captionUtils.ts';
 import { encryptBuffer, encryptFilesSequentiallyToFile, newId, timingSafeEqualString } from './crypto.ts';
 import {
   computeUploadedChunkSummary,
@@ -689,37 +690,108 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
 ];
 
-export function authenticateMcpKey(req: Request): {
-  user: StoredUser;
-  key: StoredMcpKey;
-} | null {
+export type McpAuthFailureReason =
+  | 'missing_key'
+  | 'invalid_format'
+  | 'revoked'
+  | 'expired'
+  | 'not_found_after_deploy'
+  | 'owner_missing';
+
+export type McpAuthResult =
+  | { ok: true; user: StoredUser; key: StoredMcpKey }
+  | { ok: false; status: 401; reason: McpAuthFailureReason; message: string };
+
+export function authenticateMcpKeyDetailed(req: Request): McpAuthResult {
   const authHeader = String(req.headers.authorization || '');
   const rawApiKey =
     authHeader.startsWith('Bearer ')
       ? authHeader.slice(7).trim()
       : String(req.headers['x-api-key'] || '').trim();
 
-  if (!rawApiKey || !rawApiKey.startsWith('avtx_mcp_')) {
-    return null;
+  if (!rawApiKey) {
+    return {
+      ok: false,
+      status: 401,
+      reason: 'missing_key',
+      message:
+        'Chave MCP ausente (motivo: ausente). Envie Authorization: Bearer avtx_mcp_... ou header X-API-Key.',
+    };
+  }
+
+  if (!rawApiKey.startsWith('avtx_mcp_')) {
+    return {
+      ok: false,
+      status: 401,
+      reason: 'invalid_format',
+      message:
+        'Chave MCP com formato inválido (motivo: formato_invalido). A chave deve começar com avtx_mcp_.',
+    };
   }
 
   const incomingHash = hashMcpSecret(rawApiKey);
   const db = getDb();
-  const matchedKey = db.mcpKeys.find(
-    (k) => !k.revokedAt && timingSafeEqualString(k.keyHash, incomingHash),
-  );
-  if (!matchedKey) {
-    return null;
+  const matchedAny = db.mcpKeys.find((k) => timingSafeEqualString(k.keyHash, incomingHash));
+
+  if (!matchedAny) {
+    return {
+      ok: false,
+      status: 401,
+      reason: 'not_found_after_deploy',
+      message:
+        'Chave MCP não encontrada neste servidor (motivo: nao_encontrada). Se um novo deploy acabou de subir, faça login uma vez no painel Avatix Post para restaurar a chave do Firestore — não é necessário gerar outra chave.',
+    };
   }
 
-  const user = db.users.find((u) => u.id === matchedKey.userId);
+  if (matchedAny.revokedAt) {
+    return {
+      ok: false,
+      status: 401,
+      reason: 'revoked',
+      message: `Chave MCP "${matchedAny.label}" foi revogada manualmente em ${matchedAny.revokedAt} (motivo: revogada). Gere uma nova chave em Configurações → Assistentes de IA (MCP).`,
+    };
+  }
+
+  if (matchedAny.expiresAt) {
+    const expMs = Date.parse(matchedAny.expiresAt);
+    if (!Number.isNaN(expMs) && expMs <= Date.now()) {
+      return {
+        ok: false,
+        status: 401,
+        reason: 'expired',
+        message: `Chave MCP "${matchedAny.label}" expirou em ${matchedAny.expiresAt} (motivo: expirada). Gere uma nova chave no painel.`,
+      };
+    }
+  }
+
+  const user = db.users.find((u) => u.id === matchedAny.userId);
   if (!user) {
-    return null;
+    return {
+      ok: false,
+      status: 401,
+      reason: 'owner_missing',
+      message:
+        'A conta dona desta chave MCP não foi carregada ainda (motivo: dona_ausente). Faça login no painel Avatix Post para sincronizar.',
+    };
   }
 
-  matchedKey.lastUsedAt = new Date().toISOString();
-  saveDb();
-  return { user, key: matchedKey };
+  // Debounce disk writes on lastUsedAt (>30s) so frequent MCP calls stay fast
+  const nowMs = Date.now();
+  const prevMs = matchedAny.lastUsedAt ? Date.parse(matchedAny.lastUsedAt) || 0 : 0;
+  if (!matchedAny.lastUsedAt || nowMs - prevMs >= 30_000) {
+    matchedAny.lastUsedAt = new Date(nowMs).toISOString();
+    saveDb();
+  }
+
+  return { ok: true, user, key: matchedAny };
+}
+
+export function authenticateMcpKey(req: Request): {
+  user: StoredUser;
+  key: StoredMcpKey;
+} | null {
+  const result = authenticateMcpKeyDetailed(req);
+  return result.ok ? { user: result.user, key: result.key } : null;
 }
 
 function toolTextResult(data: unknown, isError = false) {
@@ -1506,6 +1578,18 @@ export async function executeMcpTool(params: {
         return { isError: true, payload: { error: msg } };
       }
 
+      const hashtagCheck = validateAndNormalizeHashtags(
+        Array.isArray(args.hashtags) ? args.hashtags.map(String) : undefined,
+      );
+      const safeNetworkCaptions: Record<string, string> = {};
+      if (typeof args.networkCaptions === 'object' && args.networkCaptions !== null && !Array.isArray(args.networkCaptions)) {
+        for (const [k, v] of Object.entries(args.networkCaptions as Record<string, unknown>).slice(0, 10)) {
+          if (typeof v === 'string' && v.trim()) {
+            safeNetworkCaptions[String(k).slice(0, 40)] = v.trim().slice(0, 2200);
+          }
+        }
+      }
+
       const nowIso = new Date().toISOString();
       const post: StoredPost = {
         id: newId('post'),
@@ -1514,13 +1598,10 @@ export async function executeMcpTool(params: {
         status: 'scheduled',
         scheduledAt: scheduledIso,
         baseCaption: String(args.baseCaption || '').slice(0, 2200),
-        networkCaptions:
-          typeof args.networkCaptions === 'object' && args.networkCaptions !== null
-            ? (args.networkCaptions as Record<string, string>)
-            : {},
+        networkCaptions: safeNetworkCaptions,
         accountIds: validAccounts.map((a) => a.id),
         aiGenerated: Boolean(args.aiGenerated),
-        hashtags: Array.isArray(args.hashtags) ? args.hashtags.map(String).slice(0, 30) : [],
+        hashtags: hashtagCheck.normalized,
         retryCount: 0,
         maxRetries: 3,
         results: [],
@@ -1550,6 +1631,8 @@ export async function executeMcpTool(params: {
           })),
           media: { id: media.id, filename: media.filename },
           aiGenerated: post.aiGenerated,
+          hashtags: post.hashtags,
+          ...(hashtagCheck.warnings.length > 0 ? { hashtagWarnings: hashtagCheck.warnings } : {}),
           confirmationSummary: `Agendado para ${formatSaoPauloIso(post.scheduledAt)} (${APP_TIMEZONE}) em ${validAccounts.map((a) => a.handle).join(', ')}. O arquivo original será excluído automaticamente após a publicação confirmada.`,
         },
       };
@@ -2093,14 +2176,15 @@ export async function executeMcpTool(params: {
 }
 
 export async function handleMcpJsonRpc(req: Request, res: Response): Promise<void> {
-  const auth = authenticateMcpKey(req);
-  if (!auth) {
-    res.status(401).json({
+  const auth = authenticateMcpKeyDetailed(req);
+  if (!auth.ok) {
+    res.status(auth.status).json({
       jsonrpc: '2.0',
       id: req.body?.id ?? null,
       error: {
         code: -32001,
-        message: 'Chave MCP ausente, inválida ou revogada. Gere uma chave em Configurações → Assistentes de IA (MCP).',
+        message: auth.message,
+        data: { reason: auth.reason },
       },
     });
     return;
@@ -2215,11 +2299,11 @@ export async function handleMcpJsonRpc(req: Request, res: Response): Promise<voi
 
 export function handleMcpGet(req: Request, res: Response): void {
   const acceptsSse = String(req.headers.accept || '').includes('text/event-stream');
-  const auth = authenticateMcpKey(req);
+  const auth = authenticateMcpKeyDetailed(req);
 
   if (acceptsSse) {
-    if (!auth) {
-      res.status(401).json({ error: 'Chave MCP inválida ou revogada.' });
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.message, reason: auth.reason });
       return;
     }
     res.setHeader('Content-Type', 'text/event-stream');
@@ -2242,7 +2326,8 @@ export function handleMcpGet(req: Request, res: Response): void {
     endpoint: resolveMcpEndpointUrl(req),
     authentication: 'Bearer <AVATIX_MCP_KEY> ou header X-API-Key',
     docsPath: '/mcp',
-    authenticated: Boolean(auth),
+    authenticated: auth.ok,
+    ...(auth.ok ? {} : { authReason: auth.reason }),
     toolsCount: MCP_TOOLS.length,
   });
 }

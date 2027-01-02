@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { Request } from 'express';
 import type { MetaDiscoveryDiagnostic, SocialProvider } from '../src/types.ts';
 import { fetchAccountProfile, type FetchedAccountProfile, type MetaAuthorizedPage } from './socialApi.ts';
+import { getEffectiveTikTokConfig } from './store.ts';
 
 export type OAuthPurpose = SocialProvider | 'google_login';
 
@@ -398,11 +399,12 @@ export function buildAuthorizationUrl(params: {
     });
     url = `https://www.threads.com/oauth/authorize?${qs.toString()}`;
   } else if (params.provider === 'tiktok') {
+    const ttConfig = getEffectiveTikTokConfig(redirectUri);
     const qs = new URLSearchParams({
       client_key: env.clientId,
       redirect_uri: redirectUri,
       response_type: 'code',
-      scope: 'user.info.basic,video.upload',
+      scope: ttConfig.requestedScopes.join(','),
       state,
     });
     url = `https://www.tiktok.com/v2/auth/authorize/?${qs.toString()}`;
@@ -548,6 +550,8 @@ export async function exchangeCodeForTokens(params: {
   let refreshToken = '';
   let expiresInSec = 60 * 24 * 3600;
   let longLivedExchanged: boolean | undefined;
+  let tiktokGrantedScopes: string[] | undefined;
+  let tiktokOpenId: string | undefined;
 
   if (params.provider === 'instagram' && params.metaAuthFlow === 'instagram_login') {
     const body = new URLSearchParams({
@@ -658,6 +662,7 @@ export async function exchangeCodeForTokens(params: {
       refresh_token?: string;
       expires_in?: number;
       open_id?: string;
+      scope?: string;
       error_description?: string;
       error?: string;
     };
@@ -667,6 +672,15 @@ export async function exchangeCodeForTokens(params: {
     accessToken = data.access_token;
     refreshToken = data.refresh_token || data.access_token;
     expiresInSec = data.expires_in || 86400;
+    if (data.open_id) {
+      tiktokOpenId = String(data.open_id).trim();
+    }
+    if (typeof data.scope === 'string' && data.scope.trim()) {
+      tiktokGrantedScopes = data.scope
+        .split(/[,\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
   } else if (params.provider === 'youtube' || params.provider === 'google_drive') {
     const body = new URLSearchParams({
       client_id: env.clientId,
@@ -730,6 +744,14 @@ export async function exchangeCodeForTokens(params: {
     usedConfigId: params.usedConfigId,
     longLivedExchanged,
   });
+  if (params.provider === 'tiktok') {
+    if (tiktokGrantedScopes && tiktokGrantedScopes.length > 0) {
+      profile.metaPermissions = tiktokGrantedScopes;
+    }
+    if (!profile.externalId && tiktokOpenId) {
+      profile.externalId = tiktokOpenId;
+    }
+  }
   return { accessToken, refreshToken, expiresInSec, profile };
 }
 

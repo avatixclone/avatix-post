@@ -725,6 +725,42 @@
     "lastProcessedCount": 0,
     "recentRuns": [
       {
+        "ranAt": "2027-01-02T05:08:30.443Z",
+        "trigger": "startup_recovery",
+        "dueCount": 0,
+        "processedCount": 0,
+        "succeededCount": 0,
+        "partialCount": 0,
+        "failedCount": 0
+      },
+      {
+        "ranAt": "2026-12-31T20:12:11.661Z",
+        "trigger": "startup_recovery",
+        "dueCount": 0,
+        "processedCount": 0,
+        "succeededCount": 0,
+        "partialCount": 0,
+        "failedCount": 0
+      },
+      {
+        "ranAt": "2026-12-31T20:07:21.664Z",
+        "trigger": "startup_recovery",
+        "dueCount": 0,
+        "processedCount": 0,
+        "succeededCount": 0,
+        "partialCount": 0,
+        "failedCount": 0
+      },
+      {
+        "ranAt": "2026-12-31T08:42:04.458Z",
+        "trigger": "startup_recovery",
+        "dueCount": 0,
+        "processedCount": 0,
+        "succeededCount": 0,
+        "partialCount": 0,
+        "failedCount": 0
+      },
+      {
         "ranAt": "2026-12-31T08:06:31.170Z",
         "trigger": "startup_recovery",
         "dueCount": 0,
@@ -851,9 +887,36 @@
         "failedCount": 0
       }
     ],
-    "nextRunAt": "2026-12-31T08:16:44.702Z",
-    "lastRunAt": "2026-12-31T08:16:29.702Z",
+    "nextRunAt": "2027-01-02T05:13:28.960Z",
+    "lastRunAt": "2027-01-02T05:13:13.959Z",
     "lastTrigger": "interval"
   },
-  "lastKnownAppUrl": "https://ais-dev-ufrvokcn4hxco767bk2nvh-617682738099.us-east1.run.app"
+  "lastKnownAppUrl": "https://ais-dev-ufrvokcn4hxco767bk2nvh-617682738099.us-east1.run.app",
+  "firestoreAlertThresholds": {
+    "dailyReads": 2000,
+    "dailyWrites": 1000
+  },
+  "adsAddonConfig": {
+    "enabled": true,
+    "billingActive": false,
+    "name": "Pacote Anúncios",
+    "subtitle": "Google Ads, Meta Ads e YouTube Ads em um só lugar",
+    "priceMonthlyCents": 2990,
+    "includedAdAccounts": 3,
+    "extraAdAccountCents": 990,
+    "includedNetworks": [
+      "google_ads",
+      "meta_ads",
+      "youtube_ads"
+    ],
+    "trialDays": 0
+  },
+  "adsSubscriptions": [],
+  "adsAccounts": [],
+  "adsCampaigns": [],
+  "adsDailySeries": {},
+  "adsAuditLogs": [],
+  "systemAlerts": [],
+  "lastDailyAlertDateKey": "2026-12-31",
+  "lastDailyAlertRunAt": "2026-12-31T20:12:11.663Z"
 }

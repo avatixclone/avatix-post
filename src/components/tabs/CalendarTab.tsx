@@ -15,6 +15,7 @@ import {
   type DashboardSnapshot,
   type PublicMediaItem,
   type PublicPost,
+  type TikTokDirectPostConfig,
 } from '../../types';
 import { apiRequest, toSaoPauloDateKey } from '../../lib/api';
 import {
@@ -24,6 +25,8 @@ import {
   toIsoFromSaoPaulo,
 } from '../../lib/accountGroups';
 import { AccountBadge } from '../AccountBadge';
+import { buildNetworkCaptionPreview, validateAndNormalizeHashtags } from '../../lib/captionUtils';
+import { TikTokConfirmModal } from '../TikTokConfirmModal';
 
 interface CalendarTabProps {
   dashboard: DashboardSnapshot;
@@ -62,6 +65,13 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
   // Drag & drop + mobile tap-to-schedule/move state
   const [dragPayload, setDragPayload] = useState<DragPayload | null>(null);
   const [hoverDayStr, setHoverDayStr] = useState<string | null>(null);
+  const [pendingTikTokAction, setPendingTikTokAction] = useState<{
+    accountId: string;
+    initialCaption: string;
+    initialAiGenerated: boolean;
+    videoDurationSec?: number;
+    execute: (ttCfg: TikTokDirectPostConfig) => Promise<void>;
+  } | null>(null);
   const [tapSelectedMediaId, setTapSelectedMediaId] = useState<string | null>(null);
   const [tapSelectedPostId, setTapSelectedPostId] = useState<string | null>(null);
 
@@ -87,6 +97,39 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState('');
   const [error, setError] = useState('');
+  const [showNetworkPreview, setShowNetworkPreview] = useState(false);
+
+  const inlineHashtagWarnings = useMemo(() => {
+    const warnings: string[] = [];
+    const lines = baseCaption.split(/\r?\n/);
+    for (const line of lines) {
+      if (!line.includes('#')) continue;
+      // Detect tag-like line where a word lost its leading "#" (e.g. "AvatixImagine #VideoComIA")
+      const tokens = line.trim().split(/\s+/);
+      if (tokens.length >= 2) {
+        const hasHashToken = tokens.some((t) => /^#[\p{L}\p{N}_]+$/u.test(t));
+        const barePascalOrTag = tokens.filter(
+          (t) =>
+            !t.startsWith('#') &&
+            !t.startsWith('http') &&
+            !t.startsWith('@') &&
+            /^[A-Z][\p{L}\p{N}]{2,}$/u.test(t) &&
+            /[A-Z].*[A-Z]/.test(t),
+        );
+        if (hasHashToken && barePascalOrTag.length > 0) {
+          warnings.push(
+            `Possível hashtag sem "#": ${barePascalOrTag.map((t) => `"${t}"`).join(', ')}. Use "#${barePascalOrTag[0]}" para garantir que saia clicável em todas as redes.`,
+          );
+        }
+      }
+    }
+    return warnings;
+  }, [baseCaption]);
+
+  const savedTagCheck = useMemo(
+    () => (newHashtagTags.trim() ? validateAndNormalizeHashtags(newHashtagTags) : null),
+    [newHashtagTags],
+  );
 
   useEffect(() => {
     const validIds = new Set(socialAccounts.map((a) => a.id));
@@ -100,10 +143,16 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
 
   const accountGroups = useMemo(() => groupAccountsByClient(socialAccounts), [socialAccounts]);
 
-  const pendingMedia = useMemo(
-    () => dashboard.media.filter((m) => m.hasOriginalFile),
-    [dashboard.media],
-  );
+  const pendingMedia = useMemo(() => {
+    const raw = dashboard.media.filter((m) => m.hasOriginalFile);
+    const seen = new Set<string>();
+    return raw.filter((m) => {
+      const key = `${m.filename.trim().toLowerCase()}::${m.originalSizeBytes}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }, [dashboard.media]);
   const scheduledMediaIds = useMemo(
     () =>
       new Set(
@@ -116,6 +165,28 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
     [pendingMedia, scheduledMediaIds],
   );
   const mediaToUse = unscheduledMedia.length > 0 ? unscheduledMedia : pendingMedia;
+  const activeSelectedMedia =
+    (tapSelectedMediaId ? mediaToUse.find((m) => m.id === tapSelectedMediaId) : undefined) ||
+    mediaToUse[0];
+  const isImageActive = activeSelectedMedia?.mediaType === 'image';
+  const [ytAutoRemovedNotice, setYtAutoRemovedNotice] = useState(false);
+
+  useEffect(() => {
+    if (!isImageActive) {
+      setYtAutoRemovedNotice(false);
+      return;
+    }
+    const ytIds = new Set(socialAccounts.filter((a) => a.provider === 'youtube').map((a) => a.id));
+    if (ytIds.size === 0) return;
+    setSelectedAccountIds((prev) => {
+      const next = prev.filter((id) => !ytIds.has(id));
+      if (next.length !== prev.length) {
+        setYtAutoRemovedNotice(true);
+        return next;
+      }
+      return prev;
+    });
+  }, [isImageActive, socialAccounts]);
 
   const daysInMonth = useMemo(() => {
     const firstDay = new Date(viewYear, viewMonth, 1);
@@ -194,13 +265,11 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
     }
   };
 
-  const handleConfirmQuickModal = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const findTikTokOAuthAccount = (ids: string[]) =>
+    socialAccounts.find((a) => ids.includes(a.id) && a.provider === 'tiktok' && a.mode === 'oauth');
+
+  const submitQuickModalWithConfig = async (tiktokConfig?: TikTokDirectPostConfig) => {
     if (!quickModal) return;
-    if (quickModal.accountIds.length === 0) {
-      setError('Escolha pelo menos uma conta de destino.');
-      return;
-    }
     setError('');
     setFeedback('');
     setBusy(true);
@@ -218,6 +287,7 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
                 baseCaption: quickModal.caption.trim(),
                 accountIds: quickModal.accountIds,
                 aiGenerated: quickModal.aiGenerated,
+                ...(tiktokConfig ? { tiktokConfig } : {}),
               },
             ],
           }),
@@ -232,6 +302,27 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleConfirmQuickModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quickModal) return;
+    if (quickModal.accountIds.length === 0) {
+      setError('Escolha pelo menos uma conta de destino.');
+      return;
+    }
+    const ttAcc = findTikTokOAuthAccount(quickModal.accountIds);
+    if (ttAcc) {
+      setPendingTikTokAction({
+        accountId: ttAcc.id,
+        initialCaption: quickModal.caption.trim(),
+        initialAiGenerated: quickModal.aiGenerated,
+        videoDurationSec: quickModal.media.durationSec,
+        execute: async (ttCfg) => submitQuickModalWithConfig(ttCfg),
+      });
+      return;
+    }
+    await submitQuickModalWithConfig();
   };
 
   const handleDayDrop = (targetDateStr: string, e: React.DragEvent) => {
@@ -267,17 +358,7 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
     setSelectedDateStr(targetDateStr);
   };
 
-  const handleScheduleSingleDay = async () => {
-    setError('');
-    setFeedback('');
-    if (mediaToUse.length === 0) {
-      setError('Suba ao menos uma foto ou vídeo na aba Novo lote primeiro.');
-      return;
-    }
-    if (selectedAccountIds.length === 0) {
-      setError('Vincule e selecione pelo menos uma conta de rede social.');
-      return;
-    }
+  const submitSingleDayWithConfig = async (tiktokConfig?: TikTokDirectPostConfig) => {
     setBusy(true);
     try {
       const targetMedia = mediaToUse[0];
@@ -293,6 +374,7 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
                 baseCaption,
                 accountIds: selectedAccountIds,
                 aiGenerated,
+                ...(tiktokConfig ? { tiktokConfig } : {}),
               },
             ],
           }),
@@ -307,17 +389,32 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
     }
   };
 
-  const handleAutoFill30Days = async () => {
+  const handleScheduleSingleDay = async () => {
     setError('');
     setFeedback('');
     if (mediaToUse.length === 0) {
-      setError('Envie fotos ou vídeos na aba Novo lote antes de preencher o calendário.');
+      setError('Suba ao menos uma foto ou vídeo na aba Novo lote primeiro.');
       return;
     }
     if (selectedAccountIds.length === 0) {
-      setError('Vincule e selecione ao menos uma conta de rede social.');
+      setError('Vincule e selecione pelo menos uma conta de rede social.');
       return;
     }
+    const ttAcc = findTikTokOAuthAccount(selectedAccountIds);
+    if (ttAcc) {
+      setPendingTikTokAction({
+        accountId: ttAcc.id,
+        initialCaption: baseCaption,
+        initialAiGenerated: aiGenerated,
+        videoDurationSec: mediaToUse[0]?.durationSec,
+        execute: async (ttCfg) => submitSingleDayWithConfig(ttCfg),
+      });
+      return;
+    }
+    await submitSingleDayWithConfig();
+  };
+
+  const submitAutoFillWithConfig = async (tiktokConfig?: TikTokDirectPostConfig) => {
     setBusy(true);
     try {
       const start = new Date(toIsoFromSaoPaulo(selectedDateStr, timeStr));
@@ -328,6 +425,7 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
         baseCaption,
         accountIds: selectedAccountIds,
         aiGenerated,
+        ...(tiktokConfig ? { tiktokConfig } : {}),
       }));
       const res = await apiRequest<{ count: number; dashboard: DashboardSnapshot }>(
         '/api/posts/batch',
@@ -347,17 +445,51 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
     }
   };
 
+  const handleAutoFill30Days = async () => {
+    setError('');
+    setFeedback('');
+    if (mediaToUse.length === 0) {
+      setError('Envie fotos ou vídeos na aba Novo lote antes de preencher o calendário.');
+      return;
+    }
+    if (selectedAccountIds.length === 0) {
+      setError('Vincule e selecione ao menos uma conta de rede social.');
+      return;
+    }
+    const ttAcc = findTikTokOAuthAccount(selectedAccountIds);
+    if (ttAcc) {
+      setPendingTikTokAction({
+        accountId: ttAcc.id,
+        initialCaption: baseCaption,
+        initialAiGenerated: aiGenerated,
+        videoDurationSec: mediaToUse[0]?.durationSec,
+        execute: async (ttCfg) => submitAutoFillWithConfig(ttCfg),
+      });
+      return;
+    }
+    await submitAutoFillWithConfig();
+  };
+
   const handleSaveHashtag = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newHashtagName.trim() || !newHashtagTags.trim()) return;
+    const tagCheck = validateAndNormalizeHashtags(newHashtagTags);
+    const normalizedTags = tagCheck.normalized.join(' ');
+    if (!normalizedTags) {
+      setError('Informe ao menos uma hashtag válida.');
+      return;
+    }
     try {
       const res = await apiRequest<{ dashboard: DashboardSnapshot }>('/api/hashtags', {
         method: 'POST',
-        body: JSON.stringify({ name: newHashtagName.trim(), tags: newHashtagTags.trim() }),
+        body: JSON.stringify({ name: newHashtagName.trim(), tags: normalizedTags }),
       });
       onUpdate(res.dashboard);
       setNewHashtagName('');
       setNewHashtagTags('');
+      if (tagCheck.autoFixed.length > 0) {
+        setFeedback(`Grupo salvo com hashtags corrigidas: ${normalizedTags}`);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao salvar hashtags.');
     }
@@ -735,12 +867,12 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
                 </div>
               )}
 
-              {hasImageSelected && hasYouTubeSelected && (
+              {(hasImageSelected && hasYouTubeSelected) || ytAutoRemovedNotice ? (
                 <p className="mt-2 flex items-start gap-1.5 rounded-lg bg-amber-50 p-2 text-[11px] text-amber-800">
                   <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  YouTube aceita apenas vídeo; se mantiver com foto, falhará isoladamente sem bloquear as outras redes.
+                  YouTube aceita apenas vídeo — YouTube foi desmarcado automaticamente para a foto selecionada.
                 </p>
-              )}
+              ) : null}
             </div>
 
             <div className="mt-3">
@@ -766,6 +898,65 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
                   ))}
                 </div>
               )}
+              {inlineHashtagWarnings.length > 0 && (
+                <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900">
+                  <p className="font-semibold">Revise suas hashtags antes de agendar:</p>
+                  {inlineHashtagWarnings.map((w, i) => (
+                    <p key={i} className="mt-0.5">{w}</p>
+                  ))}
+                </div>
+              )}
+
+              {selectedAccountIds.length > 0 && (
+                <div className="mt-2 rounded-xl border border-[#E4DFEE] bg-[#FAFAFA] p-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowNetworkPreview((v) => !v)}
+                    className="w-full text-left text-[11px] font-bold text-[#5B21B6] hover:underline"
+                  >
+                    {showNetworkPreview
+                      ? 'Ocultar prévia por rede'
+                      : `Ver prévia por rede (${selectedAccountIds.length})`}
+                  </button>
+                  {showNetworkPreview && (
+                    <div className="mt-2 max-h-48 space-y-2 overflow-y-auto border-t border-[#E4DFEE] pt-2">
+                      {selectedAccountIds.map((accId) => {
+                        const acc = socialAccounts.find((a) => a.id === accId);
+                        if (!acc) return null;
+                        const prev = buildNetworkCaptionPreview({
+                          baseCaption,
+                          provider: acc.provider,
+                          accountId: acc.id,
+                        });
+                        return (
+                          <div key={acc.id} className="rounded-lg border border-[#E4DFEE] bg-white p-2 text-[11px]">
+                            <div className="flex items-center justify-between gap-2 font-semibold text-[#140B24]">
+                              <span className="truncate">
+                                {PROVIDER_META[acc.provider].shortName} · {acc.handle}
+                              </span>
+                              <span
+                                className={`shrink-0 font-mono tabular-nums ${
+                                  prev.wasTruncated ? 'text-amber-700' : 'text-[#584E6E]'
+                                }`}
+                              >
+                                {prev.charCount}/{prev.limit}
+                              </span>
+                            </div>
+                            <p className="mt-1 whitespace-pre-wrap break-words text-[#1B1429]">
+                              {prev.text || <em className="text-[#584E6E]">Legenda vazia</em>}
+                            </p>
+                            {prev.wasTruncated && (
+                              <p className="mt-1 text-[10px] font-semibold text-amber-800">
+                                Limite de caracteres atingido — texto será ajustado no espaço sem cortar hashtag.
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <label className="mt-3 flex cursor-pointer items-center gap-2 text-xs text-[#1B1429]">
@@ -778,10 +969,16 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
               Declarar mídia gerada por IA
             </label>
 
+            {selectedAccountIds.length === 0 && (
+              <p className="mt-3 rounded-lg bg-red-50 px-2.5 py-2 text-[11px] font-semibold text-red-700">
+                Selecione ao menos uma conta vinculada para liberar o agendamento.
+              </p>
+            )}
+
             <div className="mt-4 space-y-2">
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || selectedAccountIds.length === 0}
                 onClick={() => void handleAutoFill30Days()}
                 className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[#A3E635] px-4 text-xs font-bold text-[#140B24] hover:bg-[#84CC16] disabled:opacity-60"
               >
@@ -790,7 +987,7 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
               </button>
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || selectedAccountIds.length === 0}
                 onClick={() => void handleScheduleSingleDay()}
                 className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl border border-[#E4DFEE] bg-[#F4F2F8] px-4 text-xs font-bold text-[#140B24] hover:bg-[#E4DFEE] disabled:opacity-60"
               >
@@ -820,6 +1017,11 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
                 onChange={(e) => setNewHashtagTags(e.target.value)}
                 className="min-h-[38px] rounded-lg border border-[#E4DFEE] bg-[#FAFAFA] px-2.5 text-xs"
               />
+              {savedTagCheck && savedTagCheck.autoFixed.length > 0 && (
+                <p className="rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+                  Será corrigido automaticamente para: <strong>{savedTagCheck.normalized.join(' ')}</strong>
+                </p>
+              )}
             </div>
             <button
               type="submit"
@@ -1035,6 +1237,28 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({
           </div>
         </div>
       )}
+
+      {pendingTikTokAction && (() => {
+        const ttAccount = socialAccounts.find((a) => a.id === pendingTikTokAction.accountId);
+        if (!ttAccount) return null;
+        return (
+          <TikTokConfirmModal
+            open
+            account={ttAccount}
+            tiktokConfig={dashboard.tiktokConfig}
+            initialCaption={pendingTikTokAction.initialCaption}
+            initialAiGenerated={pendingTikTokAction.initialAiGenerated}
+            videoDurationSec={pendingTikTokAction.videoDurationSec}
+            confirmButtonLabel="Confirmar e agendar"
+            onCancel={() => setPendingTikTokAction(null)}
+            onConfirm={(cfg) => {
+              const fn = pendingTikTokAction.execute;
+              setPendingTikTokAction(null);
+              void fn(cfg);
+            }}
+          />
+        );
+      })()}
     </div>
   );
 };

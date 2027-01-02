@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, Database, Lock, Megaphone, Play, Save } from 'lucide-react';
-import type { AdminSnapshot, AdsAddonConfig, DashboardSnapshot, Plan } from '../../types';
+import { Activity, BellRing, CheckSquare, Database, ExternalLink, KeyRound, Lock, Megaphone, Play, Save } from 'lucide-react';
+import type { AdminSnapshot, AdsAddonConfig, DashboardSnapshot, Plan, TikTokConfig } from '../../types';
 import {
   apiRequest,
   formatBytes,
@@ -27,6 +27,29 @@ export const AdminTab: React.FC<AdminTabProps> = ({ dashboard, onRefreshDashboar
   const [readsThreshold, setReadsThreshold] = useState('2000');
   const [writesThreshold, setWritesThreshold] = useState('1000');
   const [adsDraft, setAdsDraft] = useState<AdsAddonConfig | null>(null);
+  const [tiktokDraft, setTikTokDraft] = useState<TikTokConfig | null>(null);
+  const [savingTikTok, setSavingTikTok] = useState(false);
+  const [checkingToday, setCheckingToday] = useState(false);
+  const [appReviewChecks, setAppReviewChecks] = useState<Record<string, boolean>>(() => {
+    try {
+      const saved = window.localStorage.getItem('avatix_meta_app_review_checklist');
+      return saved ? (JSON.parse(saved) as Record<string, boolean>) : {};
+    } catch {
+      return {};
+    }
+  });
+
+  const toggleAppReviewItem = (key: string) => {
+    setAppReviewChecks((prev) => {
+      const next = { ...prev, [key]: !prev[key] };
+      try {
+        window.localStorage.setItem('avatix_meta_app_review_checklist', JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  };
 
   const loadAdmin = async () => {
     setLoading(true);
@@ -51,6 +74,9 @@ export const AdminTab: React.FC<AdminTabProps> = ({ dashboard, onRefreshDashboar
         }
         if (snap.adsAddonConfig) {
           setAdsDraft({ ...snap.adsAddonConfig });
+        }
+        if (snap.tiktokConfig) {
+          setTikTokDraft({ ...snap.tiktokConfig });
         }
       }
     } catch (err) {
@@ -151,6 +177,61 @@ export const AdminTab: React.FC<AdminTabProps> = ({ dashboard, onRefreshDashboar
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao salvar alertas do Firestore.');
     }
+  };
+
+  const handleArchiveErrors = async () => {
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiRequest<{ archivedCount: number; admin: AdminSnapshot }>(
+        '/api/admin/errors/archive',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            reason: 'Erros antigos resolvidos movidos para histórico pelo Admin (sem apagar registros)',
+          }),
+        },
+      );
+      setAdminData(res.admin);
+      await onRefreshDashboard();
+      setNotice(
+        res.archivedCount > 0
+          ? `${res.archivedCount} erro(s) movido(s) para o histórico sem apagar registros.`
+          : 'Nenhum erro pendente para arquivar.',
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao arquivar erros.');
+    }
+  };
+
+  const handleCheckTodayAlerts = async () => {
+    setError('');
+    setNotice('');
+    setCheckingToday(true);
+    try {
+      const res = await apiRequest<{
+        result: { checkedCount: number; blockedPostsCount: number; alertsCreated: number; emailsSent: number };
+        admin: AdminSnapshot;
+      }>('/api/admin/alerts/check-today', { method: 'POST' });
+      setAdminData(res.admin);
+      await onRefreshDashboard();
+      setNotice(
+        `Checagem 07:30 concluída: ${res.result.checkedCount} post(s) de hoje avaliado(s), ${res.result.blockedPostsCount} bloqueado(s), ${res.result.alertsCreated} alerta(s) criado(s)${
+          res.result.emailsSent > 0 ? `, ${res.result.emailsSent} e-mail(s) enviado(s)` : ''
+        }.`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao executar checagem diária.');
+    } finally {
+      setCheckingToday(false);
+    }
+  };
+
+  const parseReaisToCents = (raw: string): number => {
+    const cleaned = String(raw || '').replace(',', '.').trim();
+    const num = Number.parseFloat(cleaned);
+    if (!Number.isFinite(num) || num < 0) return 0;
+    return Math.round(Number(num.toFixed(2)) * 100);
   };
 
   const handleSaveAdsConfig = async () => {
@@ -495,7 +576,7 @@ export const AdminTab: React.FC<AdminTabProps> = ({ dashboard, onRefreshDashboar
                 onChange={(e) =>
                   setAdsDraft({
                     ...adsDraft,
-                    priceMonthlyCents: Math.round(Number(e.target.value || 0) * 100),
+                    priceMonthlyCents: parseReaisToCents(e.target.value),
                   })
                 }
                 className="mt-1 w-full rounded-lg border border-[#E4DFEE] px-3 py-2 font-mono text-sm"
@@ -526,7 +607,7 @@ export const AdminTab: React.FC<AdminTabProps> = ({ dashboard, onRefreshDashboar
                 onChange={(e) =>
                   setAdsDraft({
                     ...adsDraft,
-                    extraAdAccountCents: Math.round(Number(e.target.value || 0) * 100),
+                    extraAdAccountCents: parseReaisToCents(e.target.value),
                   })
                 }
                 className="mt-1 w-full rounded-lg border border-[#E4DFEE] px-3 py-2 font-mono text-sm"
@@ -709,7 +790,7 @@ export const AdminTab: React.FC<AdminTabProps> = ({ dashboard, onRefreshDashboar
                         ...prev,
                         [p.id]: {
                           ...draft,
-                          priceMonthlyCents: Math.round(Number(e.target.value || 0) * 100),
+                          priceMonthlyCents: parseReaisToCents(e.target.value),
                         },
                       }))
                     }
@@ -789,7 +870,22 @@ export const AdminTab: React.FC<AdminTabProps> = ({ dashboard, onRefreshDashboar
                     <p className="text-xs text-[#584E6E]">{u.email}</p>
                   </td>
                   <td className="px-5 py-3 text-xs font-semibold text-[#5B21B6]">
-                    {u.planId} ({u.subscriptionStatus})
+                    {(() => {
+                      const planName =
+                        adminData.plans.find((p) => p.id === u.planId)?.name || u.planId;
+                      const isLifetime = u.role === 'admin' || (u.accessUntil || '').startsWith('2099');
+                      const statusPt =
+                        isLifetime
+                          ? 'Vitalício'
+                          : u.subscriptionStatus === 'active'
+                            ? 'Ativo'
+                            : u.subscriptionStatus === 'demo'
+                              ? 'Demo'
+                              : u.subscriptionStatus === 'past_due'
+                                ? 'Pendente'
+                                : 'Cancelado';
+                      return `${planName} · ${statusPt}`;
+                    })()}
                   </td>
                   <td className="px-5 py-3 text-right font-mono tabular-nums">{u.accountsCount}</td>
                   <td className="px-5 py-3 text-right font-mono tabular-nums">{u.postsCount}</td>
@@ -837,16 +933,30 @@ export const AdminTab: React.FC<AdminTabProps> = ({ dashboard, onRefreshDashboar
         </section>
 
         <section className="rounded-2xl border border-[#E4DFEE] bg-white p-5">
-          <h3 className="text-base font-bold text-[#140B24]">
-            Erros da fila ({adminData.errors.length})
-          </h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-base font-bold text-[#140B24]">
+              Erros da fila ({adminData.errors.length})
+            </h3>
+            {adminData.errors.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleArchiveErrors()}
+                className="min-h-[34px] rounded-lg border border-[#D8CEF0] bg-[#F4F2F8] px-3 text-xs font-semibold text-[#5B21B6] hover:bg-[#EAE4F5]"
+              >
+                Arquivar para histórico
+              </button>
+            )}
+          </div>
           {adminData.errors.length === 0 ? (
             <p className="mt-3 text-sm text-[#584E6E]">Nenhum erro pendente na fila.</p>
           ) : (
             <div className="mt-3 divide-y divide-[#E4DFEE] text-sm">
               {adminData.errors.map((errItem) => (
                 <div key={errItem.id} className="py-2.5">
-                  <p className="font-semibold text-red-700">{errItem.userEmail}</p>
+                  <p className="font-semibold text-red-700">
+                    {errItem.userEmail}
+                    {errItem.deadLetter ? ' · Erro definitivo (loop encerrado)' : ''}
+                  </p>
                   <p className="text-xs text-[#1B1429]">{errItem.lastError}</p>
                   <p className="mt-0.5 font-mono text-[11px] text-[#584E6E] tabular-nums">
                     Tentativas: {errItem.retryCount} · {formatDateTimePtBr(errItem.updatedAt)}
@@ -855,8 +965,356 @@ export const AdminTab: React.FC<AdminTabProps> = ({ dashboard, onRefreshDashboar
               ))}
             </div>
           )}
+
+          {adminData.archivedErrors && adminData.archivedErrors.length > 0 && (
+            <div className="mt-4 border-t border-[#E4DFEE] pt-3">
+              <p className="text-xs font-semibold text-[#584E6E]">
+                Histórico de erros arquivados ({adminData.archivedErrors.length})
+              </p>
+              <div className="mt-2 space-y-2 text-xs text-[#584E6E]">
+                {adminData.archivedErrors.slice(0, 6).map((arch) => (
+                  <div key={arch.id} className="rounded-lg bg-[#FAFAFA] px-3 py-2">
+                    <p className="font-semibold text-[#140B24]">{arch.userEmail}</p>
+                    <p className="truncate">{arch.lastError}</p>
+                    <p className="font-mono text-[10px]">
+                      Arquivado em {formatDateTimePtBr(arch.archivedAt)} · {arch.reason}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </section>
       </div>
+
+      {/* MCP Keys Lifecycle Table */}
+      <section className="overflow-hidden rounded-2xl border border-[#D8CEF0] bg-white">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E4DFEE] px-5 py-4">
+          <div className="flex items-center gap-2">
+            <KeyRound className="h-5 w-5 text-[#5B21B6]" />
+            <div>
+              <h3 className="text-lg font-bold text-[#140B24]">
+                Chaves MCP ({adminData.mcpKeys?.length ?? 0})
+              </h3>
+              <p className="text-xs text-[#584E6E]">
+                Chaves MCP não expiram ao publicar deploy — só param quando revogadas manualmente.
+              </p>
+            </div>
+          </div>
+        </div>
+        {!adminData.mcpKeys || adminData.mcpKeys.length === 0 ? (
+          <p className="px-5 py-4 text-sm text-[#584E6E]">Nenhuma chave MCP criada ainda.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[#F4F2F8] font-semibold text-[#584E6E]">
+                <tr>
+                  <th className="px-4 py-2.5">Nome / Assistente</th>
+                  <th className="px-4 py-2.5">Dono</th>
+                  <th className="px-4 py-2.5">Prefixo</th>
+                  <th className="px-4 py-2.5">Criada em</th>
+                  <th className="px-4 py-2.5">Último uso</th>
+                  <th className="px-4 py-2.5">Validade</th>
+                  <th className="px-4 py-2.5">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E4DFEE]">
+                {adminData.mcpKeys.map((k) => (
+                  <tr key={k.id} className="hover:bg-[#FAFAFA]">
+                    <td className="px-4 py-2.5">
+                      <p className="font-semibold text-[#140B24]">{k.label}</p>
+                      <p className="text-[11px] text-[#584E6E]">{k.assistantName}</p>
+                    </td>
+                    <td className="px-4 py-2.5 text-[#584E6E]">{k.userEmail}</td>
+                    <td className="px-4 py-2.5 font-mono text-[#140B24]">{k.keyPrefix}…</td>
+                    <td className="px-4 py-2.5 font-mono tabular-nums text-[#584E6E]">
+                      {formatDateTimePtBr(k.createdAt)}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono tabular-nums text-[#584E6E]">
+                      {k.lastUsedAt ? formatDateTimePtBr(k.lastUsedAt) : 'Ainda não usada'}
+                    </td>
+                    <td className="px-4 py-2.5 text-[#140B24]">
+                      {k.validityLabel || 'Sem expiração (só revoga manualmente)'}
+                    </td>
+                    <td className="px-4 py-2.5 font-semibold">
+                      <span
+                        className={
+                          k.status === 'active'
+                            ? 'text-[#15803D]'
+                            : k.status === 'expired'
+                              ? 'text-amber-700'
+                              : 'text-red-700'
+                        }
+                      >
+                        {k.status === 'active'
+                          ? 'Ativa'
+                          : k.status === 'expired'
+                            ? 'Expirada'
+                            : 'Revogada'}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Daily 07:30 Permission Alert + Meta App Review Checklist */}
+      <div className="grid gap-6 lg:grid-cols-2">
+        <section className="rounded-2xl border border-[#D8CEF0] bg-white p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <BellRing className="h-5 w-5 text-[#5B21B6]" />
+              <h3 className="text-base font-bold text-[#140B24]">Alertas de permissão (07:30)</h3>
+            </div>
+            <button
+              type="button"
+              disabled={checkingToday}
+              onClick={() => void handleCheckTodayAlerts()}
+              className="min-h-[36px] rounded-lg bg-[#5B21B6] px-3 text-xs font-bold text-white hover:bg-[#4C1D95] disabled:opacity-60"
+            >
+              {checkingToday ? 'Verificando...' : 'Checar posts de hoje'}
+            </button>
+          </div>
+          <div className="mt-3 space-y-2 text-xs text-[#584E6E]">
+            <p>
+              Agenda:{' '}
+              <strong className="text-[#140B24]">
+                {adminData.dailyAlertStatus?.scheduleLabel || 'Diário às 07:30 (America/Sao_Paulo)'}
+              </strong>
+            </p>
+            <p>
+              Posts de hoje bloqueados:{' '}
+              <strong
+                className={
+                  (adminData.dailyAlertStatus?.todayBlockedCount ?? 0) > 0
+                    ? 'text-red-700'
+                    : 'text-[#15803D]'
+                }
+              >
+                {adminData.dailyAlertStatus?.todayBlockedCount ?? 0}
+              </strong>
+            </p>
+            <p>
+              Última checagem:{' '}
+              <strong className="font-mono text-[#140B24]">
+                {adminData.dailyAlertStatus?.lastRunAt
+                  ? formatDateTimePtBr(adminData.dailyAlertStatus.lastRunAt)
+                  : 'Aguardando próximo ciclo após 07:30'}
+              </strong>
+            </p>
+            <p
+              className={`rounded-lg px-3 py-2 ${
+                adminData.dailyAlertStatus?.emailConfigured
+                  ? 'bg-[#F0FDF4] text-[#15803D]'
+                  : 'bg-amber-50 text-amber-900'
+              }`}
+            >
+              {adminData.dailyAlertStatus?.emailConfigured
+                ? 'Envio de e-mail configurado (RESEND_API_KEY / ALERT_WEBHOOK_URL ativo).'
+                : 'Alertas aparecem imediatamente no painel. Para também receber por e-mail às 07:30, configure RESEND_API_KEY ou ALERT_WEBHOOK_URL nas variáveis do servidor.'}
+            </p>
+          </div>
+        </section>
+
+        <section className="rounded-2xl border border-[#D8CEF0] bg-white p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CheckSquare className="h-5 w-5 text-[#5B21B6]" />
+              <h3 className="text-base font-bold text-[#140B24]">Checklist Meta App Review &amp; Ícone</h3>
+            </div>
+            <a
+              href="https://developers.facebook.com/apps/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 rounded-lg border border-[#D8CEF0] bg-[#F4F2F8] px-3 py-1.5 text-xs font-semibold text-[#5B21B6] hover:bg-[#EAE4F5]"
+            >
+              Meta Developers <ExternalLink className="h-3 w-3" />
+            </a>
+          </div>
+          <p className="mt-2 text-xs text-[#584E6E]">
+            A recusa do ícone 1024×1024 acontece na interface da Meta (não no código do app). Use este
+            checklist para concluir o envio do App Review:
+          </p>
+          <ul className="mt-3 space-y-2 text-xs text-[#1B1429]">
+            {[
+              {
+                id: 'icon',
+                label: 'Ícone 1024×1024 PNG/JPG (RGB/sRGB, sem transparência/alpha, < 5 MB, sem metadados EXIF; tente guia anônima ou converter via Preview/GIMP).',
+              },
+              {
+                id: 'screencast',
+                label: 'Screencast completo mostrando login OAuth, seleção de Página/Instagram e publicação real.',
+              },
+              {
+                id: 'calls',
+                label: 'Chamadas de teste aprovadas no painel Meta (pages_manage_posts, pages_read_engagement, instagram_content_publish, instagram_basic).',
+              },
+              {
+                id: 'test_user',
+                label: 'Usuário/instruções de teste preenchidas com acesso a uma Página de teste e conta profissional.',
+              },
+              {
+                id: 'policies',
+                label: 'URLs públicas conferidas: Privacidade, Termos e Exclusão de Dados (/privacidade, /termos, /exclusao).',
+              },
+            ].map((item) => (
+              <li key={item.id}>
+                <label className="flex cursor-pointer items-start gap-2">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(appReviewChecks[item.id])}
+                    onChange={() => toggleAppReviewItem(item.id)}
+                    className="mt-0.5 h-4 w-4 shrink-0 accent-[#5B21B6]"
+                  />
+                  <span className={appReviewChecks[item.id] ? 'text-[#584E6E] line-through' : ''}>
+                    {item.label}
+                  </span>
+                </label>
+              </li>
+            ))}
+          </ul>
+        </section>
+      </div>
+
+      {/* TikTok Sandbox / Production & Direct Post Config (NO secrets!) */}
+      {tiktokDraft && (
+        <section className="rounded-2xl border border-[#D8CEF0] bg-white p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-base font-bold text-[#140B24]">
+                Configuração TikTok (Sandbox / Production)
+              </h3>
+              <p className="text-xs text-[#584E6E]">
+                Define ambiente e escopos solicitados no OAuth sem expor Client Key ou Secret.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={savingTikTok}
+              onClick={async () => {
+                setSavingTikTok(true);
+                setError('');
+                setNotice('');
+                try {
+                  const res = await apiRequest<{ tiktokConfig: TikTokConfig; admin: AdminSnapshot }>(
+                    '/api/admin/tiktok-config',
+                    {
+                      method: 'PATCH',
+                      body: JSON.stringify({
+                        environment: tiktokDraft.environment,
+                        directPostEnabled: tiktokDraft.directPostEnabled,
+                        auditApproved: tiktokDraft.auditApproved,
+                        defaultPublishMode: tiktokDraft.defaultPublishMode,
+                      }),
+                    },
+                  );
+                  setAdminData(res.admin);
+                  setTikTokDraft(res.tiktokConfig);
+                  await onRefreshDashboard();
+                  setNotice(
+                    `Configuração TikTok salva (${res.tiktokConfig.environment} · escopos: ${res.tiktokConfig.requestedScopes.join(', ')}).`,
+                  );
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : 'Erro ao salvar configuração TikTok.');
+                } finally {
+                  setSavingTikTok(false);
+                }
+              }}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#5B21B6] px-4 text-xs font-bold text-white hover:bg-[#4C1D95] disabled:opacity-60"
+            >
+              <Save className="h-3.5 w-3.5" />
+              {savingTikTok ? 'Salvando...' : 'Salvar TikTok'}
+            </button>
+          </div>
+
+          <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <label className="text-xs font-semibold text-[#140B24]">
+              Ambiente OAuth
+              <select
+                value={tiktokDraft.environment}
+                onChange={(e) =>
+                  setTikTokDraft({
+                    ...tiktokDraft,
+                    environment: e.target.value === 'production' ? 'production' : 'sandbox',
+                  })
+                }
+                className="mt-1 min-h-[40px] w-full rounded-lg border border-[#C9BEE0] bg-white px-2.5 text-xs text-[#140B24]"
+              >
+                <option value="sandbox">Sandbox (testes)</option>
+                <option value="production">Production (após aprovação)</option>
+              </select>
+            </label>
+
+            <label className="text-xs font-semibold text-[#140B24]">
+              Modo padrão de envio
+              <select
+                value={tiktokDraft.defaultPublishMode}
+                onChange={(e) =>
+                  setTikTokDraft({
+                    ...tiktokDraft,
+                    defaultPublishMode: e.target.value === 'upload_draft' ? 'upload_draft' : 'direct_post',
+                  })
+                }
+                className="mt-1 min-h-[40px] w-full rounded-lg border border-[#C9BEE0] bg-white px-2.5 text-xs text-[#140B24]"
+              >
+                <option value="direct_post">Direct Post (video.publish)</option>
+                <option value="upload_draft">Upload / Rascunho (video.upload)</option>
+              </select>
+            </label>
+
+            <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-[#E4DFEE] bg-[#FAFAFA] px-3 py-2 text-xs text-[#140B24]">
+              <input
+                type="checkbox"
+                checked={tiktokDraft.directPostEnabled}
+                onChange={(e) => {
+                  const enabled = e.target.checked;
+                  setTikTokDraft({
+                    ...tiktokDraft,
+                    directPostEnabled: enabled,
+                    defaultPublishMode: enabled ? tiktokDraft.defaultPublishMode : 'upload_draft',
+                    requestedScopes: enabled
+                      ? ['user.info.basic', 'video.upload', 'video.publish']
+                      : ['user.info.basic', 'video.upload'],
+                  });
+                }}
+                className="h-4 w-4 accent-[#5B21B6]"
+              />
+              <span>Direct Post habilitado no app TikTok</span>
+            </label>
+
+            <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-[#E4DFEE] bg-[#FAFAFA] px-3 py-2 text-xs text-[#140B24]">
+              <input
+                type="checkbox"
+                checked={tiktokDraft.auditApproved}
+                onChange={(e) =>
+                  setTikTokDraft({ ...tiktokDraft, auditApproved: e.target.checked })
+                }
+                className="h-4 w-4 accent-[#5B21B6]"
+              />
+              <span>Auditoria TikTok aprovada (post público)</span>
+            </label>
+          </div>
+
+          <div className="mt-3 flex flex-wrap gap-x-6 gap-y-1 font-mono text-[11px] text-[#584E6E]">
+            <span>
+              Escopos OAuth:{' '}
+              <strong className="text-[#5B21B6]">
+                {tiktokDraft.requestedScopes.join(', ')}
+              </strong>
+            </span>
+            <span>
+              Credenciais no servidor:{' '}
+              <strong className={tiktokDraft.configured ? 'text-[#15803D]' : 'text-amber-700'}>
+                {tiktokDraft.configured ? 'Configuradas (ocultas)' : 'Não configuradas'}
+              </strong>
+            </span>
+            <span className="break-all">Callback: {tiktokDraft.redirectUri}</span>
+          </div>
+        </section>
+      )}
     </div>
   );
 };

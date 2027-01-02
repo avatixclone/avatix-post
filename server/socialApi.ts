@@ -7,10 +7,19 @@ import type {
   MetaRouteDiagnostic,
   MetaTargetDiagnostic,
   SocialProvider,
+  TikTokCreatorInfo,
+  TikTokPublishMode,
+  TikTokResultStatus,
 } from '../src/types.ts';
 import { decryptString, signMediaDownloadToken } from './crypto.ts';
 import { logMetaDeliveryEvent, type PreparedMetaDeliveryAsset } from './mediaDelivery.ts';
-import { resolveRuntimeBaseUrl, type StoredAccount, type StoredMedia, type StoredPost } from './store.ts';
+import {
+  getEffectiveTikTokConfig,
+  resolveRuntimeBaseUrl,
+  type StoredAccount,
+  type StoredMedia,
+  type StoredPost,
+} from './store.ts';
 
 export interface MetaAuthorizedPage extends MetaAuthorizedPageInfo {
   pageAccessToken: string;
@@ -48,6 +57,10 @@ export interface PublishNetworkOutput {
   error?: string;
   errorHint?: string;
   transcodeNotice?: string;
+  tiktokStatus?: TikTokResultStatus;
+  tiktokPublishId?: string;
+  tiktokPrivacyLevel?: string;
+  tiktokMode?: TikTokPublishMode;
 }
 
 const DEFAULT_LINKEDIN_VERSION = (process.env.LINKEDIN_API_VERSION || '202611').trim();
@@ -201,12 +214,14 @@ interface MetaTokenInspectionResult {
   routes: MetaRouteDiagnostic[];
   hasExpiredError: boolean;
   hasDevOrReviewError: boolean;
+  hasRateLimitError?: boolean;
   lastErrorText?: string;
 }
 
 function classifyMetaGraphError(code?: string, message?: string): {
   isExpired: boolean;
   isDevOrReview: boolean;
+  isRateLimit: boolean;
 } {
   const c = String(code || '').trim();
   const m = String(message || '').toLowerCase();
@@ -215,6 +230,15 @@ function classifyMetaGraphError(code?: string, message?: string): {
     m.includes('session has expired') ||
     m.includes('invalid oauth') ||
     m.includes('error validating access token');
+  const isRateLimit =
+    c === '4' ||
+    c === '17' ||
+    c === '32' ||
+    c === '613' ||
+    m.includes('application request limit reached') ||
+    m.includes('user request limit reached') ||
+    m.includes('rate limit') ||
+    m.includes('too many calls');
   const isDevOrReview =
     c === '10' ||
     c === '200' ||
@@ -223,7 +247,66 @@ function classifyMetaGraphError(code?: string, message?: string): {
     m.includes('development mode') ||
     m.includes('does not have capability') ||
     m.includes('requires app review');
-  return { isExpired, isDevOrReview };
+  return { isExpired, isDevOrReview, isRateLimit };
+}
+
+/**
+ * Normalizes hashtags (guaranteeing leading `#`, deduplicating tags already in caption)
+ * and safely composes captions across ALL social networks without stripping `#` or
+ * slicing a hashtag/URL in half when a platform limit (e.g. Threads 500 chars) applies.
+ */
+export function composeSafeNetworkCaption(
+  caption: string,
+  hashtags: string[],
+  maxChars?: number,
+): string {
+  const cleanCaption = String(caption || '').trim();
+  const existingTags = new Set(
+    (cleanCaption.match(/#[\p{L}\p{N}_]+/gu) || []).map((t) => t.toLowerCase()),
+  );
+
+  const normalizedTags: string[] = [];
+  for (const rawEntry of hashtags || []) {
+    const tokens = String(rawEntry || '')
+      .split(/[\s,;]+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+    for (const token of tokens) {
+      const cleaned = token.replace(/^#+/, '').replace(/[^\p{L}\p{N}_]/gu, '');
+      if (!cleaned) continue;
+      const hashTag = `#${cleaned}`;
+      const lower = hashTag.toLowerCase();
+      if (!existingTags.has(lower)) {
+        existingTags.add(lower);
+        normalizedTags.push(hashTag);
+      }
+    }
+  }
+
+  const tagsBlock = normalizedTags.join(' ');
+  const combined = [cleanCaption, tagsBlock].filter(Boolean).join('\n\n').trim();
+  if (!maxChars || combined.length <= maxChars) return combined;
+
+  // Keep hashtags intact whenever possible by trimming only the body on a whitespace boundary.
+  if (tagsBlock && tagsBlock.length + 2 < maxChars) {
+    const bodyBudget = maxChars - tagsBlock.length - 2; // reserve "\n\n"
+    let trimmedBody = cleanCaption.slice(0, Math.max(0, bodyBudget)).trim();
+    if (trimmedBody.length < cleanCaption.length) {
+      const lastSpace = trimmedBody.lastIndexOf(' ');
+      if (lastSpace > bodyBudget * 0.45) {
+        trimmedBody = trimmedBody.slice(0, lastSpace).trim();
+      }
+      if (trimmedBody.length >= 4 && trimmedBody.length + 1 <= bodyBudget) {
+        trimmedBody = `${trimmedBody}…`;
+      }
+    }
+    return [trimmedBody, tagsBlock].filter(Boolean).join('\n\n').trim();
+  }
+
+  // Fallback: truncate cleanly at whitespace so no token/hashtag is broken mid-word.
+  const slice = combined.slice(0, maxChars);
+  const lastSpace = slice.lastIndexOf(' ');
+  return (lastSpace > maxChars * 0.5 ? slice.slice(0, lastSpace) : slice).trim();
 }
 
 export async function inspectMetaTokenAndPermissions(
@@ -248,6 +331,7 @@ export async function inspectMetaTokenAndPermissions(
   let expiresAt: string | undefined;
   let hasExpiredError = false;
   let hasDevOrReviewError = false;
+  let hasRateLimitError = false;
   let lastErrorText: string | undefined;
 
   if (options?.authFlow === 'instagram_login') {
@@ -290,6 +374,7 @@ export async function inspectMetaTokenAndPermissions(
       const flags = classifyMetaGraphError(err.code, err.message);
       if (flags.isExpired) hasExpiredError = true;
       if (flags.isDevOrReview) hasDevOrReviewError = true;
+      if (flags.isRateLimit) hasRateLimitError = true;
       lastErrorText = `${err.code}: ${err.message}`;
       routes.push({
         route: '/me/permissions',
@@ -370,6 +455,11 @@ export async function inspectMetaTokenAndPermissions(
         });
       } else {
         const err = extractApiError(dbgRes.status, dbgParsed, secrets);
+        const flags = classifyMetaGraphError(err.code, err.message);
+        if (flags.isExpired) hasExpiredError = true;
+        if (flags.isRateLimit) hasRateLimitError = true;
+        if (flags.isDevOrReview) hasDevOrReviewError = true;
+        lastErrorText = `${err.code}: ${err.message}`;
         routes.push({
           route: '/debug_token',
           count: 0,
@@ -406,6 +496,7 @@ export async function inspectMetaTokenAndPermissions(
     routes,
     hasExpiredError,
     hasDevOrReviewError,
+    hasRateLimitError,
     lastErrorText,
   };
 }
@@ -1239,11 +1330,30 @@ export async function discoverMetaPagesAndInstagram(
   let diagnosisSummary = '';
   let recommendedAction: MetaDiscoveryDiagnostic['recommendedAction'] = 'none';
 
+  const hasRateLimitError =
+    Boolean(tokenInfo.hasRateLimitError) ||
+    routes.some(
+      (r) =>
+        r.status === 'error' &&
+        /\b(4|17|32|613)\b|request limit reached|rate limit|too many calls/i.test(r.error || ''),
+    );
+  const tokenRoutesErrored =
+    tokenInfo.tokenType === 'UNKNOWN' &&
+    tokenInfo.permissionsGranted.length === 0 &&
+    routes.some(
+      (r) => (r.route === '/me/permissions' || r.route === '/debug_token') && r.status === 'error',
+    );
+
   if (tokenInfo.isValid === false || hasExpiredError) {
     diagnosisCode = 'TOKEN_EXPIRED';
     recommendedAction = 'reconnect_oauth';
     diagnosisSummary =
       'Token da Meta expirado ou revogado (código 190). Clique em "Reconectar OAuth" para renovar.';
+  } else if (hasRateLimitError) {
+    diagnosisCode = 'RATE_LIMITED';
+    recommendedAction = 'refresh_account';
+    diagnosisSummary =
+      'Limite temporário de requisições da Meta atingido (erro #4/#17/#32). Aguarde alguns minutos antes de clicar em "Re-testar descoberta".';
   } else if (hasDevOrReviewError && pages.length === 0 && standaloneIgAccounts.length === 0) {
     diagnosisCode = 'DEV_MODE_OR_APP_REVIEW';
     recommendedAction = 'reconnect_grant_permission';
@@ -1270,6 +1380,11 @@ export async function discoverMetaPagesAndInstagram(
         recommendedAction = 'reconnect_grant_permission';
         diagnosisSummary =
           'Página encontrada, mas sem permissão pages_manage_posts (ou tarefa CREATE_CONTENT/MANAGE). Clique em "Reconectar concedendo permissão".';
+      } else if (tokenRoutesErrored) {
+        diagnosisCode = 'TOKEN_UNVERIFIED';
+        recommendedAction = 'refresh_account';
+        diagnosisSummary =
+          'Não foi possível validar o tipo e as permissões do token na Meta (/me/permissions ou /debug_token retornou erro). Evite confiar como OK até re-testar em alguns minutos.';
       } else {
         diagnosisCode = 'OK';
         recommendedAction = pages.length > 1 ? 'choose_pages' : 'none';
@@ -1291,6 +1406,11 @@ export async function discoverMetaPagesAndInstagram(
         recommendedAction = 'reconnect_grant_permission';
         diagnosisSummary =
           'Conta Instagram Profissional encontrada, mas sem permissão instagram_content_publish. Clique em "Reconectar concedendo permissão".';
+      } else if (tokenRoutesErrored) {
+        diagnosisCode = 'TOKEN_UNVERIFIED';
+        recommendedAction = 'refresh_account';
+        diagnosisSummary =
+          'Não foi possível validar o tipo e as permissões do token na Meta (/me/permissions ou /debug_token retornou erro). Re-teste em alguns minutos.';
       } else {
         const igPage = pages.find((p) => Boolean(p.instagramBusiness?.id));
         const igHandle =
@@ -2138,13 +2258,8 @@ export async function publishToOfficialNetwork(params: {
     process.env.TIKTOK_CLIENT_SECRET,
   ];
 
-  const finalCaption = [
-    caption,
-    post.hashtags.length > 0 ? post.hashtags.join(' ') : '',
-  ]
-    .filter(Boolean)
-    .join('\n\n')
-    .trim();
+  const finalCaption = composeSafeNetworkCaption(caption, post.hashtags);
+  const threadsCaption = composeSafeNetworkCaption(caption, post.hashtags, 500);
 
   try {
     // 1. LinkedIn Official API (OpenID + Share on LinkedIn w_member_social)
@@ -2921,7 +3036,7 @@ export async function publishToOfficialNetwork(params: {
         const createParams = new URLSearchParams({
           media_type: media.mediaType === 'video' ? 'VIDEO' : 'IMAGE',
           ...(media.mediaType === 'video' ? { video_url: mediaUrl } : { image_url: mediaUrl }),
-          ...(finalCaption ? { text: finalCaption.slice(0, 500) } : {}),
+          ...(threadsCaption ? { text: threadsCaption } : {}),
           ...(sendAiFlag ? { is_made_with_ai: 'true' } : {}),
           access_token: accessToken,
         });
@@ -3144,73 +3259,215 @@ export async function publishToOfficialNetwork(params: {
       };
     }
 
-    // 6. TikTok Content Posting API
+    // 6. TikTok Content Posting API (Direct Post + Upload/rascunho + chunked upload + status polling)
     if (account.provider === 'tiktok') {
       if (media.mediaType !== 'video') {
         return {
           ok: false,
           errorCode: 'TIKTOK_VIDEO_REQUIRED',
-          error: 'TikTok (escopo video.upload) exige arquivo de vídeo (.mp4/.mov/.webm).',
+          error: 'TikTok exige arquivo de vídeo (.mp4/.mov/.webm).',
+          tiktokStatus: 'failed',
         };
       }
-      if (!mediaBuffer) {
+      if (!mediaBuffer || mediaBuffer.length === 0) {
         return {
           ok: false,
           errorCode: 'MEDIA_MISSING',
           error: 'Arquivo de vídeo original não encontrado para envio ao TikTok.',
+          tiktokStatus: 'failed',
         };
       }
 
-      const initRes = await fetch(`${bases.tiktok}/v2/post/publish/inbox/video/init/`, {
+      const ttEnvConfig = getEffectiveTikTokConfig(baseUrl ? `${baseUrl}/api/auth/tiktok/callback` : undefined);
+      const ttPostCfg = post.tiktokConfig;
+      const mode: TikTokPublishMode =
+        ttPostCfg?.mode || (ttEnvConfig.directPostEnabled ? ttEnvConfig.defaultPublishMode : 'upload_draft');
+
+      // Safety gate: Direct Post requires explicit owner confirmation and non-empty privacy level
+      if (mode === 'direct_post') {
+        if (!ttPostCfg?.confirmedByOwner) {
+          return {
+            ok: false,
+            errorCode: 'TIKTOK_CONFIRMATION_REQUIRED',
+            error:
+              'Publicação direta no TikTok bloqueada: é obrigatória a confirmação explícita do dono (privacidade, interações, divulgação comercial e IA) antes de enviar.',
+            errorHint: 'Abra o post na Fila ou no Calendário, revise as opções da conta TikTok e confirme para publicar.',
+            tiktokStatus: 'failed',
+            tiktokMode: 'direct_post',
+          };
+        }
+        if (!ttPostCfg.privacyLevel || !ttPostCfg.privacyLevel.trim()) {
+          return {
+            ok: false,
+            errorCode: 'TIKTOK_PRIVACY_REQUIRED',
+            error: 'Selecione explicitamente o nível de privacidade do vídeo no TikTok antes de publicar.',
+            tiktokStatus: 'failed',
+            tiktokMode: 'direct_post',
+          };
+        }
+      }
+
+      const chunkPlan = computeTikTokChunkPlan(mediaBuffer.length);
+      const initEndpoint =
+        mode === 'direct_post'
+          ? `${bases.tiktok}/v2/post/publish/video/init/`
+          : `${bases.tiktok}/v2/post/publish/inbox/video/init/`;
+
+      const captionWithTags = composeSafeNetworkCaption(
+        ttPostCfg?.title?.trim() || caption,
+        post.hashtags,
+      ).slice(0, 2200);
+
+      const initPayload: Record<string, unknown> = {
+        source_info: {
+          source: 'FILE_UPLOAD',
+          video_size: mediaBuffer.length,
+          chunk_size: chunkPlan.chunkSize,
+          total_chunk_count: chunkPlan.totalChunkCount,
+        },
+      };
+
+      if (mode === 'direct_post' && ttPostCfg) {
+        initPayload.post_info = {
+          title: captionWithTags,
+          privacy_level: ttPostCfg.privacyLevel,
+          disable_comment: Boolean(ttPostCfg.disableComment),
+          disable_duet: Boolean(ttPostCfg.disableDuet),
+          disable_stitch: Boolean(ttPostCfg.disableStitch),
+          brand_content_toggle: Boolean(ttPostCfg.brandContentToggle),
+          brand_organic_toggle: Boolean(ttPostCfg.brandOrganicToggle),
+          is_aigc: Boolean(ttPostCfg.isAigc || post.aiGenerated),
+        };
+      }
+
+      const initRes = await fetch(initEndpoint, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${accessToken}`,
           'Content-Type': 'application/json; charset=UTF-8',
         },
-        body: JSON.stringify({
-          source_info: {
-            source: 'FILE_UPLOAD',
-            video_size: mediaBuffer.length,
-            chunk_size: mediaBuffer.length,
-            total_chunk_count: 1,
-          },
-        }),
+        body: JSON.stringify(initPayload),
       });
       const initParsed = await parseJsonSafe(initRes);
+      const initErrObj = initParsed.json?.error as { code?: string; message?: string } | undefined;
       const initData = initParsed.json?.data as { publish_id?: string; upload_url?: string } | undefined;
-      if (!initRes.ok || !initData?.upload_url || !initData?.publish_id) {
+      if (
+        !initRes.ok ||
+        (initErrObj?.code && initErrObj.code !== 'ok') ||
+        !initData?.upload_url ||
+        !initData?.publish_id
+      ) {
         const err = extractApiError(initRes.status, initParsed, secrets);
+        const code = initErrObj?.code && initErrObj.code !== 'ok' ? initErrObj.code : err.code;
+        const msg = initErrObj?.message || err.message;
         return {
           ok: false,
-          errorCode: err.code,
-          error: `TikTok init falhou (${err.code}): ${err.message}`,
+          errorCode: code,
+          error: `TikTok ${mode === 'direct_post' ? 'Direct Post' : 'rascunho'} init falhou (${code}): ${msg}`,
+          errorHint:
+            code === 'scope_not_authorized' || String(msg).toLowerCase().includes('scope')
+              ? 'Autorize o escopo video.publish reconectando a conta TikTok em Contas.'
+              : code === 'unaudited_client_can_only_post_to_private_accounts'
+                ? 'App TikTok ainda em pré-auditoria: escolha "Somente eu (SELF_ONLY)" ou use conta privada no Sandbox.'
+                : undefined,
+          tiktokStatus: 'failed',
+          tiktokMode: mode,
         };
       }
 
-      const putRes = await fetch(initData.upload_url, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': media.mimeType || 'video/mp4',
-          'Content-Range': `bytes 0-${mediaBuffer.length - 1}/${mediaBuffer.length}`,
-          'Content-Length': String(mediaBuffer.length),
-        },
-        body: new Uint8Array(mediaBuffer),
-      });
-      if (!putRes.ok) {
-        const putParsed = await parseJsonSafe(putRes);
-        const err = extractApiError(putRes.status, putParsed, secrets);
+      const publishId = initData.publish_id;
+      const uploadOut = await uploadBufferToTikTokInChunks(
+        initData.upload_url,
+        mediaBuffer,
+        media.mimeType || 'video/mp4',
+        chunkPlan,
+        secrets,
+      );
+      if (!uploadOut.ok) {
         return {
           ok: false,
-          errorCode: err.code,
-          error: `TikTok upload falhou (${err.code}): ${err.message}`,
+          errorCode: uploadOut.errorCode,
+          error: uploadOut.error,
+          tiktokStatus: 'failed',
+          tiktokPublishId: publishId,
+          tiktokMode: mode,
+          tiktokPrivacyLevel: ttPostCfg?.privacyLevel,
         };
       }
 
+      // Poll official Content Posting status endpoint
+      const poll = await pollTikTokPublishStatus(accessToken, publishId, bases.tiktok, secrets);
       const cleanHandle = account.handle.replace(/^@/, '') || 'tiktok';
+      const firstPublicId =
+        Array.isArray(poll.publicPostIds) && poll.publicPostIds.length > 0
+          ? String(poll.publicPostIds[0])
+          : undefined;
+
+      if (poll.status === 'FAILED') {
+        return {
+          ok: false,
+          errorCode: poll.failReason || 'TIKTOK_PUBLISH_FAILED',
+          error: `TikTok processamento falhou (${poll.failReason || 'FAILED'}).`,
+          errorHint:
+            poll.failReason === 'spam_risk_too_many_pending_share'
+              ? 'Limite de envios pendentes atingido no TikTok. Publique/descarte rascunhos pendentes no app.'
+              : poll.failReason === 'picture_size_check_failed' || poll.failReason === 'file_format_check_failed'
+                ? 'Formato ou resolução recusados pelo TikTok. Use MP4 H.264 vertical 9:16.'
+                : 'O arquivo original permanece seguro no Avatix Post para nova tentativa.',
+          tiktokStatus: 'failed',
+          tiktokPublishId: publishId,
+          tiktokMode: mode,
+          tiktokPrivacyLevel: ttPostCfg?.privacyLevel,
+        };
+      }
+
+      if (mode === 'upload_draft' || poll.status === 'SEND_TO_USER_INBOX') {
+        return {
+          ok: true,
+          externalPostId: publishId,
+          publicUrl: `https://www.tiktok.com/@${cleanHandle}`,
+          tiktokStatus: 'draft_sent',
+          tiktokPublishId: publishId,
+          tiktokMode: 'upload_draft',
+          transcodeNotice: 'Rascunho enviado para a caixa de entrada do app TikTok para revisão e publicação final.',
+        };
+      }
+
+      if (poll.status === 'PUBLISH_COMPLETE') {
+        const isRestricted =
+          ttPostCfg?.privacyLevel === 'SELF_ONLY' || !ttEnvConfig.auditApproved;
+        const postUrl = firstPublicId
+          ? `https://www.tiktok.com/@${cleanHandle}/video/${firstPublicId}`
+          : `https://www.tiktok.com/@${cleanHandle}`;
+        return {
+          ok: true,
+          externalPostId: firstPublicId || publishId,
+          publicUrl: postUrl,
+          tiktokStatus: isRestricted ? 'private_restricted' : 'published',
+          tiktokPublishId: publishId,
+          tiktokMode: 'direct_post',
+          tiktokPrivacyLevel: ttPostCfg?.privacyLevel,
+          ...(isRestricted
+            ? {
+                transcodeNotice:
+                  ttPostCfg?.privacyLevel === 'SELF_ONLY'
+                    ? 'Publicado como Privado / Somente eu (SELF_ONLY).'
+                    : 'Enviado via Direct Post antes da auditoria TikTok — a visualização pode ficar restrita até a aprovação.',
+              }
+            : {}),
+        };
+      }
+
+      // Still PROCESSING_UPLOAD / PROCESSING_DOWNLOAD after bounded polls
       return {
         ok: true,
-        externalPostId: initData.publish_id,
+        externalPostId: publishId,
         publicUrl: `https://www.tiktok.com/@${cleanHandle}`,
+        tiktokStatus: 'publishing',
+        tiktokPublishId: publishId,
+        tiktokMode: mode,
+        tiktokPrivacyLevel: ttPostCfg?.privacyLevel,
+        transcodeNotice: `TikTok ainda processando o vídeo (publish_id: ${publishId}). Confira no app TikTok em instantes.`,
       };
     }
 
@@ -3224,6 +3481,249 @@ export async function publishToOfficialNetwork(params: {
       ok: false,
       errorCode: 'NETWORK_EXCEPTION',
       error: sanitizeSecretText(err instanceof Error ? err.message : String(err), secrets).slice(0, 400),
+    };
+  }
+}
+
+const TIKTOK_CHUNK_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB per TikTok Content Posting API rules (5–64 MB)
+
+export interface TikTokChunkPlan {
+  chunkSize: number;
+  totalChunkCount: number;
+  totalSize: number;
+}
+
+export function computeTikTokChunkPlan(totalSize: number, preferredChunkSize = TIKTOK_CHUNK_SIZE_BYTES): TikTokChunkPlan {
+  const safeTotal = Math.max(0, Math.floor(totalSize));
+  if (safeTotal <= preferredChunkSize) {
+    return {
+      chunkSize: safeTotal,
+      totalChunkCount: 1,
+      totalSize: safeTotal,
+    };
+  }
+  const chunkSize = Math.max(5 * 1024 * 1024, Math.min(64 * 1024 * 1024, preferredChunkSize));
+  const totalChunkCount = Math.max(1, Math.floor(safeTotal / chunkSize));
+  return {
+    chunkSize,
+    totalChunkCount,
+    totalSize: safeTotal,
+  };
+}
+
+export async function uploadBufferToTikTokInChunks(
+  uploadUrl: string,
+  mediaBuffer: Buffer,
+  mimeType: string,
+  plan: TikTokChunkPlan,
+  secrets: Array<string | undefined> = [],
+): Promise<{ ok: boolean; errorCode?: string; error?: string; chunksUploaded: number }> {
+  const totalSize = mediaBuffer.length;
+  let chunksUploaded = 0;
+
+  for (let i = 0; i < plan.totalChunkCount; i += 1) {
+    const start = i * plan.chunkSize;
+    const isLast = i === plan.totalChunkCount - 1;
+    const endExclusive = isLast ? totalSize : Math.min(totalSize, start + plan.chunkSize);
+    const slice = mediaBuffer.subarray(start, endExclusive);
+    const endInclusive = endExclusive - 1;
+
+    const putRes = await fetch(uploadUrl, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': mimeType || 'video/mp4',
+        'Content-Range': `bytes ${start}-${endInclusive}/${totalSize}`,
+        'Content-Length': String(slice.length),
+      },
+      body: new Uint8Array(slice),
+    });
+
+    if (!putRes.ok) {
+      const putParsed = await parseJsonSafe(putRes);
+      const err = extractApiError(putRes.status, putParsed, secrets);
+      return {
+        ok: false,
+        errorCode: err.code,
+        error: `TikTok upload falhou na parte ${i + 1}/${plan.totalChunkCount} (${err.code}): ${err.message}`,
+        chunksUploaded,
+      };
+    }
+    chunksUploaded += 1;
+  }
+
+  return { ok: true, chunksUploaded };
+}
+
+export interface TikTokPollOutcome {
+  status: 'PUBLISH_COMPLETE' | 'SEND_TO_USER_INBOX' | 'PROCESSING_UPLOAD' | 'PROCESSING_DOWNLOAD' | 'FAILED' | 'UNKNOWN';
+  failReason?: string;
+  publicPostIds?: Array<string | number>;
+  uploadedBytes?: number;
+  attempts: number;
+}
+
+export async function pollTikTokPublishStatus(
+  accessToken: string,
+  publishId: string,
+  tiktokApiBase?: string,
+  secrets: Array<string | undefined> = [],
+): Promise<TikTokPollOutcome> {
+  const base = (tiktokApiBase || getApiBaseOverrides().tiktok).replace(/\/+$/, '');
+  const rawDelay = Number(process.env.AVATIX_TIKTOK_POLL_DELAY_MS);
+  const delayMs = Number.isFinite(rawDelay) && rawDelay >= 0 ? rawDelay : 1200;
+  const maxAttempts = 6;
+  let lastStatus: TikTokPollOutcome['status'] = 'PROCESSING_UPLOAD';
+  let lastFailReason: string | undefined;
+  let lastPublicIds: Array<string | number> | undefined;
+  let lastUploadedBytes: number | undefined;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const res = await fetch(`${base}/v2/post/publish/status/fetch/`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+        },
+        body: JSON.stringify({ publish_id: publishId }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      const parsed = await parseJsonSafe(res);
+      const dataNode = parsed.json?.data as
+        | {
+            status?: string;
+            fail_reason?: string;
+            publicaly_available_post_id?: Array<string | number>;
+            uploaded_bytes?: number;
+          }
+        | undefined;
+      const errNode = parsed.json?.error as { code?: string; message?: string } | undefined;
+
+      if (!res.ok || (errNode?.code && errNode.code !== 'ok')) {
+        lastFailReason = sanitizeSecretText(errNode?.message || errNode?.code || `HTTP_${res.status}`, secrets);
+      } else if (dataNode?.status) {
+        const rawStatus = String(dataNode.status).toUpperCase();
+        if (
+          rawStatus === 'PUBLISH_COMPLETE' ||
+          rawStatus === 'SEND_TO_USER_INBOX' ||
+          rawStatus === 'PROCESSING_UPLOAD' ||
+          rawStatus === 'PROCESSING_DOWNLOAD' ||
+          rawStatus === 'FAILED'
+        ) {
+          lastStatus = rawStatus;
+        } else {
+          lastStatus = 'UNKNOWN';
+        }
+        if (dataNode.fail_reason) lastFailReason = String(dataNode.fail_reason);
+        if (Array.isArray(dataNode.publicaly_available_post_id)) {
+          lastPublicIds = dataNode.publicaly_available_post_id;
+        }
+        if (typeof dataNode.uploaded_bytes === 'number') {
+          lastUploadedBytes = dataNode.uploaded_bytes;
+        }
+
+        if (
+          lastStatus === 'PUBLISH_COMPLETE' ||
+          lastStatus === 'SEND_TO_USER_INBOX' ||
+          lastStatus === 'FAILED'
+        ) {
+          return {
+            status: lastStatus,
+            failReason: lastFailReason,
+            publicPostIds: lastPublicIds,
+            uploadedBytes: lastUploadedBytes,
+            attempts: attempt,
+          };
+        }
+      }
+    } catch {
+      // transient network retry
+    }
+
+    if (attempt < maxAttempts && delayMs > 0) {
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+
+  return {
+    status: lastStatus,
+    failReason: lastFailReason,
+    publicPostIds: lastPublicIds,
+    uploadedBytes: lastUploadedBytes,
+    attempts: maxAttempts,
+  };
+}
+
+export async function fetchTikTokCreatorInfo(accessToken: string): Promise<
+  | { ok: true; creatorInfo: TikTokCreatorInfo }
+  | { ok: false; errorCode: string; error: string }
+> {
+  const bases = getApiBaseOverrides();
+  const secrets = [accessToken];
+  try {
+    const res = await fetch(`${bases.tiktok}/v2/post/publish/creator_info/query/`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+      },
+      body: JSON.stringify({}),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const parsed = await parseJsonSafe(res);
+    const errNode = parsed.json?.error as { code?: string; message?: string } | undefined;
+    const dataNode = parsed.json?.data as
+      | {
+          creator_avatar_url?: string;
+          creator_username?: string;
+          creator_nickname?: string;
+          privacy_level_options?: unknown;
+          comment_disabled?: boolean;
+          duet_disabled?: boolean;
+          stitch_disabled?: boolean;
+          max_video_post_duration_sec?: number;
+        }
+      | undefined;
+
+    if (!res.ok || (errNode?.code && errNode.code !== 'ok') || !dataNode) {
+      const err = extractApiError(res.status, parsed, secrets);
+      const code = errNode?.code && errNode.code !== 'ok' ? errNode.code : err.code;
+      const msg = sanitizeSecretText(errNode?.message || err.message, secrets);
+      return {
+        ok: false,
+        errorCode: code,
+        error:
+          code === 'scope_not_authorized'
+            ? 'Escopo video.publish ainda não foi autorizado nesta conta TikTok. Clique em "Revincular" em Contas para habilitar Direct Post.'
+            : `Não foi possível consultar opções da conta no TikTok (${code}): ${msg}`,
+      };
+    }
+
+    const privacyLevelOptions = Array.isArray(dataNode.privacy_level_options)
+      ? dataNode.privacy_level_options.map((v) => String(v)).filter(Boolean)
+      : [];
+
+    return {
+      ok: true,
+      creatorInfo: {
+        creatorAvatarUrl: dataNode.creator_avatar_url ? String(dataNode.creator_avatar_url) : undefined,
+        creatorUsername: dataNode.creator_username ? String(dataNode.creator_username).replace(/^@/, '') : undefined,
+        creatorNickname: dataNode.creator_nickname ? String(dataNode.creator_nickname) : undefined,
+        privacyLevelOptions,
+        commentDisabled: Boolean(dataNode.comment_disabled),
+        duetDisabled: Boolean(dataNode.duet_disabled),
+        stitchDisabled: Boolean(dataNode.stitch_disabled),
+        maxVideoPostDurationSec:
+          typeof dataNode.max_video_post_duration_sec === 'number' && dataNode.max_video_post_duration_sec > 0
+            ? dataNode.max_video_post_duration_sec
+            : 600,
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      errorCode: 'NETWORK_EXCEPTION',
+      error: sanitizeSecretText(err instanceof Error ? err.message : String(err), secrets).slice(0, 320),
     };
   }
 }

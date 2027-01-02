@@ -11,6 +11,7 @@ import {
   Upload,
 } from 'lucide-react';
 import type { DashboardSnapshot } from '../types';
+import { apiRequest } from '../lib/api';
 import { BrandMark, PWAInstallButton } from './BrandMark';
 import { AccountsTab } from './tabs/AccountsTab';
 import { AdminTab } from './tabs/AdminTab';
@@ -190,6 +191,55 @@ export const Workspace: React.FC<WorkspaceProps> = ({
         </header>
 
         <main className="mx-auto w-full max-w-6xl flex-1 px-4 pt-5 pb-24 sm:px-6 lg:px-8 lg:py-8">
+          {dashboard.systemAlerts && dashboard.systemAlerts.length > 0 && (
+            <div className="mb-4 space-y-2">
+              {dashboard.systemAlerts.slice(0, 3).map((alert) => (
+                <div
+                  key={alert.id}
+                  role="alert"
+                  className={`flex flex-wrap items-start justify-between gap-3 rounded-xl border px-4 py-3 text-xs ${
+                    alert.severity === 'critical'
+                      ? 'border-red-200 bg-red-50 text-red-950'
+                      : 'border-amber-200 bg-amber-50 text-amber-950'
+                  }`}
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="font-bold">{alert.title}</p>
+                    <p className="mt-0.5 leading-relaxed">{alert.message}</p>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('accounts')}
+                      className="rounded-lg bg-[#5B21B6] px-2.5 py-1.5 font-bold text-white hover:bg-[#4C1D95]"
+                    >
+                      Revincular em Contas
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('queue')}
+                      className="rounded-lg border border-current/25 bg-white/80 px-2.5 py-1.5 font-semibold"
+                    >
+                      Ver Fila
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void apiRequest<{ dashboard: DashboardSnapshot }>(`/api/alerts/${alert.id}/dismiss`, {
+                          method: 'POST',
+                        })
+                          .then((res) => onUpdate(res.dashboard))
+                          .catch(() => undefined);
+                      }}
+                      className="px-1 font-semibold underline"
+                    >
+                      Dispensar
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
           {dashboard.quotaWarning && dismissedQuotaMsg !== dashboard.quotaWarning && (
             <div
               role="status"
@@ -222,7 +272,11 @@ export const Workspace: React.FC<WorkspaceProps> = ({
             />
           )}
           {activeTab === 'queue' && (
-            <QueueTab dashboard={dashboard} onUpdate={onUpdate} />
+            <QueueTab
+              dashboard={dashboard}
+              onUpdate={onUpdate}
+              onGoToAccounts={() => setActiveTab('accounts')}
+            />
           )}
           {activeTab === 'accounts' && (
             <AccountsTab dashboard={dashboard} onUpdate={onUpdate} />
