@@ -725,6 +725,15 @@
     "lastProcessedCount": 0,
     "recentRuns": [
       {
+        "ranAt": "2027-01-02T05:28:53.409Z",
+        "trigger": "startup_recovery",
+        "dueCount": 0,
+        "processedCount": 0,
+        "succeededCount": 0,
+        "partialCount": 0,
+        "failedCount": 0
+      },
+      {
         "ranAt": "2027-01-02T05:08:30.443Z",
         "trigger": "startup_recovery",
         "dueCount": 0,
@@ -887,8 +896,8 @@
         "failedCount": 0
       }
     ],
-    "nextRunAt": "2027-01-02T05:13:28.960Z",
-    "lastRunAt": "2027-01-02T05:13:13.959Z",
+    "nextRunAt": "2027-01-02T05:32:06.917Z",
+    "lastRunAt": "2027-01-02T05:31:51.916Z",
     "lastTrigger": "interval"
   },
   "lastKnownAppUrl": "https://ais-dev-ufrvokcn4hxco767bk2nvh-617682738099.us-east1.run.app",

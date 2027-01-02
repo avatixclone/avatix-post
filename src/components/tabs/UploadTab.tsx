@@ -11,8 +11,11 @@ import {
   FolderOpen,
   GripVertical,
   Image as ImageIcon,
+  Loader2,
+  Lock,
   Pause,
   Play,
+  RefreshCw,
   RotateCcw,
   Send,
   ShieldCheck,
@@ -25,7 +28,12 @@ import {
 import {
   PROVIDER_META,
   type DashboardSnapshot,
+  type PostResult,
   type PublicMediaItem,
+  type TikTokConfig,
+  type TikTokCreatorInfo,
+  type TikTokDirectPostConfig,
+  type TikTokPublishMode,
 } from '../../types';
 import {
   ApiError,
@@ -68,6 +76,13 @@ interface UploadTabProps {
 type ScheduleMode = 'daily' | 'same_day' | 'manual' | 'now';
 
 const SAME_DAY_TIMES = ['08:00', '11:00', '14:00', '17:00', '19:30', '21:00'];
+
+const TIKTOK_PRIVACY_LABELS: Record<string, string> = {
+  PUBLIC_TO_EVERYONE: 'Público (todos podem ver)',
+  MUTUAL_FOLLOW_FRIENDS: 'Amigos mútuos',
+  FOLLOWER_OF_CREATOR: 'Seguidores',
+  SELF_ONLY: 'Somente eu (privado)',
+};
 
 interface UploadQueueItem {
   localId: string;
@@ -161,11 +176,39 @@ export const UploadTab: React.FC<UploadTabProps> = ({
   const [deleteFromDrive, setDeleteFromDrive] = useState(false);
   const [importingDrive, setImportingDrive] = useState(false);
 
+  // TikTok Direct Post state (loaded live from /api/accounts/:id/tiktok-creator-info on Step 3)
+  const [ttLoading, setTtLoading] = useState(false);
+  const [ttLoadError, setTtLoadError] = useState('');
+  const [ttLoadErrorCode, setTtLoadErrorCode] = useState('');
+  const [ttCreatorInfo, setTtCreatorInfo] = useState<TikTokCreatorInfo | null>(null);
+  const [ttEffectiveCfg, setTtEffectiveCfg] = useState<TikTokConfig | undefined>(dashboard.tiktokConfig);
+  const [ttGrantedScopes, setTtGrantedScopes] = useState<string[]>([]);
+  const [ttDirectPostAvailable, setTtDirectPostAvailable] = useState(true);
+  const [ttMode, setTtMode] = useState<TikTokPublishMode>(
+    dashboard.tiktokConfig?.directPostEnabled === false ? 'upload_draft' : 'direct_post',
+  );
+  const [ttTitle, setTtTitle] = useState('');
+  const [ttPrivacyLevel, setTtPrivacyLevel] = useState(''); // NEVER pre-select!
+  const [ttAllowComment, setTtAllowComment] = useState(false);
+  const [ttAllowDuet, setTtAllowDuet] = useState(false);
+  const [ttAllowStitch, setTtAllowStitch] = useState(false);
+  const [ttCommercialEnabled, setTtCommercialEnabled] = useState(false);
+  const [ttBrandOrganic, setTtBrandOrganic] = useState(false);
+  const [ttBrandContent, setTtBrandContent] = useState(false);
+  const [ttOwnerConfirmed, setTtOwnerConfirmed] = useState(false);
+  const [ttFetchAttempt, setTtFetchAttempt] = useState(0);
+
   // Success state
   const [successInfo, setSuccessInfo] = useState<{
     count: number;
     nextDateLabel: string;
     publishedNow: boolean;
+    publishedResults?: Array<{
+      postId: string;
+      status: string;
+      results: PostResult[];
+      lastError?: string;
+    }>;
   } | null>(null);
 
   // Load persisted draft once per user (preserves caption, accounts, dates, AI flag, and incomplete uploads across reload)
@@ -678,6 +721,125 @@ export const UploadTab: React.FC<UploadTabProps> = ({
     );
   };
 
+  const selectedAccounts = socialAccounts.filter((a) => selectedAccountIds.includes(a.id));
+  const selectedTikTokOAuthAccount = useMemo(
+    () => selectedAccounts.find((a) => a.provider === 'tiktok' && a.mode === 'oauth') || null,
+    [selectedAccounts],
+  );
+
+  // Fetch official TikTok creator_info whenever Step 3 opens with a TikTok OAuth account
+  useEffect(() => {
+    if (step !== 3 || !selectedTikTokOAuthAccount) return;
+    let active = true;
+    setTtLoading(true);
+    setTtLoadError('');
+    setTtLoadErrorCode('');
+    setTtCreatorInfo(null);
+    setTtPrivacyLevel(''); // Always require explicit manual choice!
+    setTtOwnerConfirmed(false);
+    setTtGrantedScopes(selectedTikTokOAuthAccount.metaPermissions || []);
+
+    const firstMediaCaption =
+      batchItems[0] ? (captions[batchItems[0].id] ?? sharedCaption ?? '').trim() : sharedCaption.trim();
+    setTtTitle((prev) => (prev.trim() ? prev : firstMediaCaption));
+
+    void apiRequest<{
+      ok: boolean;
+      tiktokConfig?: TikTokConfig;
+      grantedScopes?: string[];
+      directPostAvailable?: boolean;
+      creatorInfo?: TikTokCreatorInfo;
+      errorCode?: string;
+      error?: string;
+    }>(`/api/accounts/${selectedTikTokOAuthAccount.id}/tiktok-creator-info`)
+      .then((res) => {
+        if (!active) return;
+        if (res.tiktokConfig) setTtEffectiveCfg(res.tiktokConfig);
+        if (Array.isArray(res.grantedScopes)) setTtGrantedScopes(res.grantedScopes);
+        if (typeof res.directPostAvailable === 'boolean') {
+          setTtDirectPostAvailable(res.directPostAvailable);
+        }
+        if (res.ok && res.creatorInfo) {
+          setTtCreatorInfo(res.creatorInfo);
+          if (res.creatorInfo.commentDisabled) setTtAllowComment(false);
+          if (res.creatorInfo.duetDisabled) setTtAllowDuet(false);
+          if (res.creatorInfo.stitchDisabled) setTtAllowStitch(false);
+        } else {
+          setTtLoadErrorCode(res.errorCode || 'CREATOR_INFO_ERROR');
+          setTtLoadError(
+            res.error || 'A API do TikTok não retornou as opções reais da conta (creator_info).',
+          );
+          if (res.directPostAvailable === false) {
+            setTtDirectPostAvailable(false);
+          }
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        setTtLoadErrorCode(
+          err instanceof ApiError && err.code ? err.code : 'CREATOR_INFO_FETCH_FAILED',
+        );
+        setTtLoadError(
+          err instanceof Error
+            ? err.message
+            : 'Erro ao consultar creator_info no TikTok. Publicação direta bloqueada por segurança.',
+        );
+      })
+      .finally(() => {
+        if (active) setTtLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step, selectedTikTokOAuthAccount?.id, ttFetchAttempt]);
+
+  const ttIsDirectPost = ttMode === 'direct_post';
+  const ttAuditApproved = Boolean(ttEffectiveCfg?.auditApproved ?? dashboard.tiktokConfig?.auditApproved);
+  const ttPrivacyOptions = ttCreatorInfo?.privacyLevelOptions || [];
+  const ttMaxDurationSec = ttCreatorInfo?.maxVideoPostDurationSec || 600;
+  const ttLongestVideoSec = useMemo(
+    () =>
+      batchItems.reduce(
+        (max, item) => (typeof item.durationSec === 'number' && item.durationSec > max ? item.durationSec : max),
+        0,
+      ),
+    [batchItems],
+  );
+  const ttExceedsDuration = Boolean(
+    selectedTikTokOAuthAccount && ttCreatorInfo && ttLongestVideoSec > ttMaxDurationSec,
+  );
+  const ttMissingCommercialChoice =
+    Boolean(selectedTikTokOAuthAccount) &&
+    ttIsDirectPost &&
+    ttCommercialEnabled &&
+    !ttBrandOrganic &&
+    !ttBrandContent;
+  const ttBrandedWithSelfOnly =
+    Boolean(selectedTikTokOAuthAccount) &&
+    ttIsDirectPost &&
+    ttCommercialEnabled &&
+    ttBrandContent &&
+    ttPrivacyLevel === 'SELF_ONLY';
+  const ttHasVideo = batchItems.every((m) => m.mediaType === 'video');
+  const ttDirectPostBlocked = Boolean(
+    selectedTikTokOAuthAccount &&
+      ttIsDirectPost &&
+      (ttLoading ||
+        Boolean(ttLoadError) ||
+        !ttCreatorInfo ||
+        !ttDirectPostAvailable ||
+        !ttPrivacyLevel.trim() ||
+        ttExceedsDuration ||
+        ttMissingCommercialChoice ||
+        ttBrandedWithSelfOnly ||
+        !ttHasVideo),
+  );
+  const ttConfirmationBlocked = Boolean(
+    selectedTikTokOAuthAccount && (!ttOwnerConfirmed || ttDirectPostBlocked),
+  );
+
   const handleConfirmBatch = async () => {
     setError('');
     setMessage('');
@@ -691,36 +853,147 @@ export const UploadTab: React.FC<UploadTabProps> = ({
       setStep(2);
       return;
     }
+
+    let builtTikTokConfig: TikTokDirectPostConfig | undefined;
+    if (selectedTikTokOAuthAccount) {
+      if (!ttHasVideo) {
+        setError('O TikTok exige arquivo de vídeo (.mp4/.mov/.webm).');
+        return;
+      }
+      if (ttIsDirectPost) {
+        if (ttLoading || ttLoadError || !ttCreatorInfo) {
+          setError(
+            ttLoadError
+              ? `Publicação direta bloqueada: ${ttLoadError}`
+              : 'Aguarde a consulta de creator_info do TikTok antes de confirmar.',
+          );
+          return;
+        }
+        if (!ttPrivacyLevel.trim()) {
+          setError('Escolha manualmente quem pode ver o vídeo (privacidade) antes de confirmar.');
+          return;
+        }
+        if (ttExceedsDuration) {
+          setError(
+            `O vídeo selecionado (${Math.round(ttLongestVideoSec)}s) ultrapassa o limite permitido pela conta TikTok (${ttMaxDurationSec}s).`,
+          );
+          return;
+        }
+        if (ttMissingCommercialChoice) {
+          setError('Marque "Sua marca" e/ou "Conteúdo patrocinado" na divulgação comercial.');
+          return;
+        }
+        if (ttBrandedWithSelfOnly) {
+          setError('Conteúdo patrocinado de terceiros não pode ser publicado como "Somente eu".');
+          return;
+        }
+      }
+      if (!ttOwnerConfirmed) {
+        setError('Marque a confirmação explícita do dono da conta TikTok para continuar.');
+        return;
+      }
+      builtTikTokConfig = {
+        mode: ttMode,
+        title: (ttTitle.trim() || sharedCaption.trim() || '').slice(0, 2200),
+        privacyLevel: ttIsDirectPost ? ttPrivacyLevel : '',
+        disableComment: ttIsDirectPost
+          ? ttCreatorInfo?.commentDisabled
+            ? true
+            : !ttAllowComment
+          : true,
+        disableDuet: ttIsDirectPost
+          ? ttCreatorInfo?.duetDisabled
+            ? true
+            : !ttAllowDuet
+          : true,
+        disableStitch: ttIsDirectPost
+          ? ttCreatorInfo?.stitchDisabled
+            ? true
+            : !ttAllowStitch
+          : true,
+        brandContentToggle: ttIsDirectPost && ttCommercialEnabled ? ttBrandContent : false,
+        brandOrganicToggle: ttIsDirectPost && ttCommercialEnabled ? ttBrandOrganic : false,
+        isAigc: aiGenerated,
+        confirmedByOwner: ttOwnerConfirmed,
+        confirmedAt: new Date().toISOString(),
+        creatorUsername:
+          ttCreatorInfo?.creatorUsername || selectedTikTokOAuthAccount.handle.replace(/^@/, ''),
+        creatorMaxDurationSec: ttCreatorInfo?.maxVideoPostDurationSec,
+      };
+    }
+
     setScheduling(true);
     try {
-      const items = batchItems.map((media, idx) => ({
-        mediaId: media.id,
-        scheduledAt: computeScheduledIsoForIndex(media.id, idx),
-        baseCaption: (captions[media.id] ?? sharedCaption ?? '').trim(),
-        accountIds: selectedAccountIds,
-        aiGenerated,
-      }));
-      const res = await apiRequest<{ count: number; dashboard: DashboardSnapshot }>(
-        '/api/posts/batch',
-        {
-          method: 'POST',
-          body: JSON.stringify({ items }),
-        },
-      );
+      const items = batchItems.map((media, idx) => {
+        const rawCaption = (captions[media.id] ?? sharedCaption ?? '').trim();
+        const effectiveCaption =
+          selectedTikTokOAuthAccount && batchItems.length === 1 && ttTitle.trim()
+            ? ttTitle.trim()
+            : rawCaption;
+        return {
+          mediaId: media.id,
+          scheduledAt: computeScheduledIsoForIndex(media.id, idx),
+          baseCaption: effectiveCaption,
+          accountIds: selectedAccountIds,
+          aiGenerated,
+          ...(builtTikTokConfig ? { tiktokConfig: builtTikTokConfig } : {}),
+        };
+      });
+      const res = await apiRequest<{
+        count: number;
+        postIds?: string[];
+        dashboard: DashboardSnapshot;
+      }>('/api/posts/batch', {
+        method: 'POST',
+        body: JSON.stringify({ items }),
+      });
       let latestDashboard = res.dashboard;
+      const publishedResults: Array<{
+        postId: string;
+        status: string;
+        results: PostResult[];
+        lastError?: string;
+      }> = [];
+
       if (scheduleMode === 'now' && res.count > 0) {
-        const newPosts = latestDashboard.posts
-          .filter((p) => items.some((it) => it.mediaId === p.mediaId && p.status === 'scheduled'))
-          .slice(-res.count);
+        const createdIds = Array.isArray(res.postIds) && res.postIds.length > 0 ? res.postIds : [];
+        const newPosts =
+          createdIds.length > 0
+            ? createdIds
+                .map((id) => latestDashboard.posts.find((p) => p.id === id))
+                .filter((p): p is NonNullable<typeof p> => Boolean(p))
+            : latestDashboard.posts
+                .filter((p) => items.some((it) => it.mediaId === p.mediaId && p.status === 'scheduled'))
+                .slice(-res.count);
+
         for (const p of newPosts) {
           try {
-            const pubRes = await apiRequest<{ dashboard: DashboardSnapshot }>(
-              `/api/posts/${p.id}/publish-now`,
-              { method: 'POST', body: JSON.stringify({ simulateError: false }) },
-            );
+            const pubRes = await apiRequest<{
+              post: { id: string; status: string; results: PostResult[]; lastError?: string } | null;
+              dashboard: DashboardSnapshot;
+            }>(`/api/posts/${p.id}/publish-now`, {
+              method: 'POST',
+              body: JSON.stringify({
+                simulateError: false,
+                ...(builtTikTokConfig ? { tiktokConfig: builtTikTokConfig } : {}),
+              }),
+            });
             latestDashboard = pubRes.dashboard;
-          } catch {
-            // Individual post failure stays isolated in queue
+            if (pubRes.post) {
+              publishedResults.push({
+                postId: pubRes.post.id,
+                status: pubRes.post.status,
+                results: pubRes.post.results || [],
+                lastError: pubRes.post.lastError,
+              });
+            }
+          } catch (pubErr) {
+            publishedResults.push({
+              postId: p.id,
+              status: 'failed',
+              results: [],
+              lastError: pubErr instanceof Error ? pubErr.message : 'Erro ao publicar agora.',
+            });
           }
         }
       }
@@ -728,10 +1001,14 @@ export const UploadTab: React.FC<UploadTabProps> = ({
       clearBatchDraft(userId);
       setUploadQueue([]);
       setRecoveredResumables([]);
+      setTtPrivacyLevel('');
+      setTtOwnerConfirmed(false);
+      setTtTitle('');
       setSuccessInfo({
         count: res.count,
         nextDateLabel: items[0] ? formatSpDateTimeShort(items[0].scheduledAt) : '—',
         publishedNow: scheduleMode === 'now',
+        publishedResults: publishedResults.length > 0 ? publishedResults : undefined,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao confirmar agendamento.');
@@ -740,24 +1017,105 @@ export const UploadTab: React.FC<UploadTabProps> = ({
     }
   };
 
-  const selectedAccounts = socialAccounts.filter((a) => selectedAccountIds.includes(a.id));
-
   if (successInfo) {
+    const anyFailed = Boolean(
+      successInfo.publishedResults?.some((pr) => pr.status === 'failed'),
+    );
     return (
-      <div className="mx-auto max-w-xl rounded-2xl border border-[#D8CEF0] bg-white p-8 text-center">
-        <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-[#F0FDF4] text-[#15803D]">
-          <CheckCircle2 className="h-8 w-8" />
+      <div className="mx-auto max-w-xl rounded-2xl border border-[#D8CEF0] bg-white p-6 sm:p-8">
+        <div className="text-center">
+          <div
+            className={`mx-auto flex h-14 w-14 items-center justify-center rounded-full ${
+              anyFailed ? 'bg-red-50 text-red-700' : 'bg-[#F0FDF4] text-[#15803D]'
+            }`}
+          >
+            {anyFailed ? <AlertTriangle className="h-8 w-8" /> : <CheckCircle2 className="h-8 w-8" />}
+          </div>
+          <h2 className="mt-4 text-2xl font-bold text-[#140B24]">
+            {successInfo.publishedNow
+              ? anyFailed
+                ? 'Envio concluído com falha'
+                : `${successInfo.count} post(s) enviado(s)!`
+              : `${successInfo.count} post(s) agendado(s) com sucesso!`}
+          </h2>
+          <p className="mt-2 text-sm text-[#584E6E]">
+            {successInfo.publishedNow
+              ? 'Confira abaixo o status real retornado por cada rede (também salvo na Fila/Histórico).'
+              : `Próxima publicação prevista para ${successInfo.nextDateLabel} (horário de Brasília).`}
+          </p>
         </div>
-        <h2 className="mt-4 text-2xl font-bold text-[#140B24]">
-          {successInfo.publishedNow
-            ? `${successInfo.count} post(s) enviado(s) para publicação!`
-            : `${successInfo.count} post(s) agendado(s) com sucesso!`}
-        </h2>
-        <p className="mt-2 text-sm text-[#584E6E]">
-          {successInfo.publishedNow
-            ? 'Cada rede publica de forma independente. Acompanhe os links e resultados na Fila.'
-            : `Próxima publicação prevista para ${successInfo.nextDateLabel} (horário de Brasília).`}
-        </p>
+
+        {successInfo.publishedResults && successInfo.publishedResults.length > 0 && (
+          <div className="mt-5 space-y-2.5 text-left">
+            {successInfo.publishedResults.map((pr) => (
+              <div
+                key={pr.postId}
+                className="rounded-xl border border-[#E4DFEE] bg-[#FAFAFA] p-3 text-xs"
+              >
+                {pr.results.length === 0 ? (
+                  <p className="text-red-700">{pr.lastError || 'Erro ao enviar post.'}</p>
+                ) : (
+                  <div className="space-y-2">
+                    {pr.results.map((r) => {
+                      const ttLabel =
+                        r.provider === 'tiktok' && r.status === 'published'
+                          ? r.tiktokStatus === 'draft_sent'
+                            ? 'Rascunho enviado'
+                            : r.tiktokStatus === 'publishing'
+                              ? 'Publicando'
+                              : r.tiktokStatus === 'private_restricted'
+                                ? 'Privado/restrito'
+                                : 'Publicado'
+                          : r.status === 'published'
+                            ? 'Publicado'
+                            : 'Erro';
+                      return (
+                        <div key={`${pr.postId}-${r.accountId}`} className="space-y-0.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-bold text-[#140B24]">
+                              {PROVIDER_META[r.provider].shortName} {r.handle}
+                            </span>
+                            <span
+                              className={`font-semibold ${
+                                r.status === 'failed'
+                                  ? 'text-red-700'
+                                  : r.tiktokStatus === 'private_restricted'
+                                    ? 'text-amber-800'
+                                    : 'text-[#15803D]'
+                              }`}
+                            >
+                              {ttLabel}
+                            </span>
+                          </div>
+                          {r.provider === 'tiktok' && r.tiktokPrivacyLevel && (
+                            <p className="font-mono text-[11px] text-[#584E6E]">
+                              Privacidade: {TIKTOK_PRIVACY_LABELS[r.tiktokPrivacyLevel] || r.tiktokPrivacyLevel}
+                            </p>
+                          )}
+                          {(r.tiktokPublishId || r.externalPostId) && (
+                            <p className="font-mono text-[11px] text-[#584E6E] break-all">
+                              ID: {r.externalPostId || r.tiktokPublishId}
+                            </p>
+                          )}
+                          {r.transcodeNotice && (
+                            <p className="text-[11px] text-[#5B21B6]">{r.transcodeNotice}</p>
+                          )}
+                          {r.status === 'failed' && r.error && (
+                            <p className="text-red-700">
+                              {r.errorCode ? `[${r.errorCode}] ` : ''}
+                              {r.error}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
         <div className="mt-6 flex flex-col justify-center gap-3 sm:flex-row">
           {onGoToQueue && (
             <button
@@ -776,6 +1134,9 @@ export const UploadTab: React.FC<UploadTabProps> = ({
               setSharedCaption('');
               setCaptions({});
               setSelectedOrderIds([]);
+              setTtTitle('');
+              setTtPrivacyLevel('');
+              setTtOwnerConfirmed(false);
               setMessage('');
             }}
             className="min-h-[48px] rounded-xl border border-[#C9BEE0] bg-white px-6 text-sm font-semibold text-[#5B21B6] hover:bg-[#F4F2F8]"
@@ -1721,6 +2082,388 @@ export const UploadTab: React.FC<UploadTabProps> = ({
             })}
           </div>
 
+          {/* Mandatory TikTok Direct Post Configuration & creator_info */}
+          {selectedTikTokOAuthAccount && (
+            <div className="space-y-4 rounded-2xl border border-[#5B21B6] bg-[#FAFAFA] p-4 sm:p-5">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-bold text-[#140B24]">
+                    Configuração obrigatória — TikTok Direct Post
+                  </h4>
+                  <p className="text-xs text-[#584E6E]">
+                    Opções carregadas diretamente de <code>creator_info/query/</code> da conta selecionada.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={ttLoading}
+                  onClick={() => setTtFetchAttempt((n) => n + 1)}
+                  className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-[#D8CEF0] bg-white px-3 text-xs font-semibold text-[#5B21B6] hover:bg-[#F4F2F8] disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${ttLoading ? 'animate-spin' : ''}`} />
+                  Atualizar opções
+                </button>
+              </div>
+
+              {/* Creator identity */}
+              <div className="flex items-center gap-3 rounded-xl border border-[#E4DFEE] bg-white p-3">
+                {ttCreatorInfo?.creatorAvatarUrl || selectedTikTokOAuthAccount.avatarUrl ? (
+                  <img
+                    src={ttCreatorInfo?.creatorAvatarUrl || selectedTikTokOAuthAccount.avatarUrl}
+                    alt={ttCreatorInfo?.creatorNickname || selectedTikTokOAuthAccount.displayName}
+                    referrerPolicy="no-referrer"
+                    className="h-11 w-11 rounded-full object-cover"
+                  />
+                ) : (
+                  <div className="flex h-11 w-11 items-center justify-center rounded-full bg-[#140B24] text-xs font-bold text-white">
+                    TT
+                  </div>
+                )}
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-bold text-[#140B24]">
+                    {ttCreatorInfo?.creatorNickname || selectedTikTokOAuthAccount.displayName}
+                  </p>
+                  <p className="truncate font-mono text-xs text-[#584E6E]">
+                    @{ttCreatorInfo?.creatorUsername || selectedTikTokOAuthAccount.handle.replace(/^@/, '')}
+                    {ttEffectiveCfg
+                      ? ` · ${ttEffectiveCfg.environment === 'production' ? 'Production' : 'Sandbox'}`
+                      : ''}
+                    {ttCreatorInfo ? ` · Máx. ${ttMaxDurationSec}s` : ''}
+                  </p>
+                  {ttGrantedScopes.length > 0 && (
+                    <p className="mt-0.5 truncate font-mono text-[10px] text-[#5B21B6]">
+                      Escopos: {ttGrantedScopes.join(', ')}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {/* Pre-audit warning */}
+              {!ttAuditApproved && (
+                <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <p>
+                    <strong>Pré-auditoria TikTok:</strong> antes da aprovação final da auditoria, o
+                    TikTok pode restringir a visualização (ex.: privado / <code>SELF_ONLY</code>) e
+                    aplicar limites de envio.
+                  </p>
+                </div>
+              )}
+
+              {/* Mode toggle */}
+              <div className="grid gap-2 sm:grid-cols-2">
+                <button
+                  type="button"
+                  disabled={!ttDirectPostAvailable}
+                  onClick={() => setTtMode('direct_post')}
+                  className={`rounded-xl border p-3 text-left text-xs ${
+                    ttIsDirectPost
+                      ? 'border-[#5B21B6] bg-white text-[#140B24] ring-1 ring-[#5B21B6]'
+                      : 'border-[#E4DFEE] bg-white text-[#584E6E]'
+                  } disabled:opacity-50`}
+                >
+                  <p className="flex items-center gap-1.5 font-bold text-[#140B24]">
+                    <Send className="h-3.5 w-3.5 text-[#5B21B6]" />
+                    Publicar direto (Direct Post)
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-[#584E6E]">
+                    Usa <code>video.publish</code> com as escolhas abaixo.
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTtMode('upload_draft')}
+                  className={`rounded-xl border p-3 text-left text-xs ${
+                    !ttIsDirectPost
+                      ? 'border-[#5B21B6] bg-white text-[#140B24] ring-1 ring-[#5B21B6]'
+                      : 'border-[#E4DFEE] bg-white text-[#584E6E]'
+                  }`}
+                >
+                  <p className="flex items-center gap-1.5 font-bold text-[#140B24]">
+                    <Lock className="h-3.5 w-3.5 text-[#5B21B6]" />
+                    Enviar como rascunho
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-[#584E6E]">
+                    Usa <code>video.upload</code> (caixa de entrada do app TikTok).
+                  </p>
+                </button>
+              </div>
+
+              {ttLoading && (
+                <div className="flex items-center gap-2 rounded-xl bg-white p-3 text-xs text-[#5B21B6]">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Consultando <code>creator_info/query/</code> oficial no TikTok...
+                </div>
+              )}
+
+              {ttLoadError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-700"
+                >
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <div>
+                    <p className="font-bold">
+                      Falha ao consultar creator_info ({ttLoadErrorCode || 'ERRO'}) — Direct Post bloqueado
+                    </p>
+                    <p className="mt-0.5">{ttLoadError}</p>
+                    <p className="mt-1 text-[11px]">
+                      Nenhum valor padrão oculto é usado. Corrija o erro e clique em &ldquo;Atualizar opções&rdquo;.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {!ttHasVideo && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-700"
+                >
+                  O TikTok exige arquivo de vídeo (.mp4/.mov/.webm). Remova imagens do lote para publicar no TikTok.
+                </div>
+              )}
+
+              {ttExceedsDuration && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-700"
+                >
+                  O vídeo ({Math.round(ttLongestVideoSec)}s) ultrapassa o limite permitido nesta conta
+                  TikTok ({ttMaxDurationSec}s).
+                </div>
+              )}
+
+              {/* Editable Caption / Title */}
+              <div>
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-bold text-[#140B24]" htmlFor="upload-tt-caption">
+                    Legenda editável (TikTok)
+                  </label>
+                  <span className="font-mono text-[11px] text-[#584E6E] tabular-nums">
+                    {ttTitle.length}/2200
+                  </span>
+                </div>
+                <textarea
+                  id="upload-tt-caption"
+                  rows={2}
+                  maxLength={2200}
+                  value={ttTitle}
+                  onChange={(e) => setTtTitle(e.target.value)}
+                  placeholder="Digite a legenda e #hashtags do vídeo..."
+                  className="mt-1 w-full rounded-xl border border-[#C9BEE0] bg-white px-3 py-2 text-sm text-[#140B24] focus:border-[#5B21B6] focus:outline-none"
+                />
+              </div>
+
+              {/* Direct Post Options */}
+              {ttIsDirectPost && (
+                <div className="space-y-4">
+                  {/* Privacy — NO pre-selection */}
+                  <div>
+                    <label className="text-xs font-bold text-[#140B24]" htmlFor="upload-tt-privacy">
+                      Quem pode ver este vídeo? (obrigatório) <span className="text-red-600">*</span>
+                    </label>
+                    <select
+                      id="upload-tt-privacy"
+                      value={ttPrivacyLevel}
+                      disabled={ttLoading || Boolean(ttLoadError) || ttPrivacyOptions.length === 0}
+                      onChange={(e) => setTtPrivacyLevel(e.target.value)}
+                      className="mt-1 min-h-[44px] w-full rounded-xl border border-[#C9BEE0] bg-white px-3 text-sm text-[#140B24] focus:border-[#5B21B6] focus:outline-none disabled:bg-[#F3F4F6]"
+                    >
+                      <option value="">Selecione manualmente a privacidade...</option>
+                      {ttPrivacyOptions.map((opt) => (
+                        <option key={opt} value={opt}>
+                          {TIKTOK_PRIVACY_LABELS[opt] || opt}
+                        </option>
+                      ))}
+                    </select>
+                    {!ttPrivacyLevel && !ttLoading && !ttLoadError && (
+                      <p className="mt-1 text-[11px] font-semibold text-amber-800">
+                        Nenhuma privacidade é pré-marcada. Escolha uma opção para liberar o envio.
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Interactions */}
+                  <div>
+                    <p className="text-xs font-bold text-[#140B24]">Interações permitidas</p>
+                    <div className="mt-1.5 grid gap-2 sm:grid-cols-3">
+                      <label className="flex items-center gap-2 rounded-xl border border-[#E4DFEE] bg-white px-3 py-2.5 text-xs text-[#1B1429]">
+                        <input
+                          type="checkbox"
+                          checked={ttAllowComment}
+                          disabled={
+                            Boolean(ttCreatorInfo?.commentDisabled) ||
+                            ttLoading ||
+                            Boolean(ttLoadError) ||
+                            !ttCreatorInfo
+                          }
+                          onChange={(e) => setTtAllowComment(e.target.checked)}
+                          className="h-4 w-4 accent-[#5B21B6]"
+                        />
+                        <span>Permitir comentários</span>
+                      </label>
+                      <label className="flex items-center gap-2 rounded-xl border border-[#E4DFEE] bg-white px-3 py-2.5 text-xs text-[#1B1429]">
+                        <input
+                          type="checkbox"
+                          checked={ttAllowDuet}
+                          disabled={
+                            Boolean(ttCreatorInfo?.duetDisabled) ||
+                            ttLoading ||
+                            Boolean(ttLoadError) ||
+                            !ttCreatorInfo
+                          }
+                          onChange={(e) => setTtAllowDuet(e.target.checked)}
+                          className="h-4 w-4 accent-[#5B21B6]"
+                        />
+                        <span>Permitir dueto</span>
+                      </label>
+                      <label className="flex items-center gap-2 rounded-xl border border-[#E4DFEE] bg-white px-3 py-2.5 text-xs text-[#1B1429]">
+                        <input
+                          type="checkbox"
+                          checked={ttAllowStitch}
+                          disabled={
+                            Boolean(ttCreatorInfo?.stitchDisabled) ||
+                            ttLoading ||
+                            Boolean(ttLoadError) ||
+                            !ttCreatorInfo
+                          }
+                          onChange={(e) => setTtAllowStitch(e.target.checked)}
+                          className="h-4 w-4 accent-[#5B21B6]"
+                        />
+                        <span>Permitir costura</span>
+                      </label>
+                    </div>
+                    {(ttCreatorInfo?.commentDisabled ||
+                      ttCreatorInfo?.duetDisabled ||
+                      ttCreatorInfo?.stitchDisabled) && (
+                      <p className="mt-1 text-[11px] text-[#584E6E]">
+                        Itens bloqueados refletem as restrições atuais configuradas na própria conta TikTok.
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Commercial Content Disclosure */}
+                  <div className="rounded-xl border border-[#E4DFEE] bg-white p-3">
+                    <label className="flex cursor-pointer items-center justify-between gap-2 text-xs font-bold text-[#140B24]">
+                      <span>Divulgação comercial (promove marca, produto ou serviço?)</span>
+                      <input
+                        type="checkbox"
+                        checked={ttCommercialEnabled}
+                        disabled={ttLoading || Boolean(ttLoadError) || !ttCreatorInfo}
+                        onChange={(e) => {
+                          setTtCommercialEnabled(e.target.checked);
+                          if (!e.target.checked) {
+                            setTtBrandOrganic(false);
+                            setTtBrandContent(false);
+                          }
+                        }}
+                        className="h-4 w-4 accent-[#5B21B6]"
+                      />
+                    </label>
+                    {ttCommercialEnabled && (
+                      <div className="mt-2.5 space-y-2 border-t border-[#E4DFEE] pt-2.5 text-xs text-[#1B1429]">
+                        <label className="flex cursor-pointer items-start gap-2">
+                          <input
+                            type="checkbox"
+                            checked={ttBrandOrganic}
+                            onChange={(e) => setTtBrandOrganic(e.target.checked)}
+                            className="mt-0.5 h-4 w-4 accent-[#5B21B6]"
+                          />
+                          <span>
+                            <strong>Sua marca</strong> — promove você ou seu próprio negócio.
+                          </span>
+                        </label>
+                        <label className="flex cursor-pointer items-start gap-2">
+                          <input
+                            type="checkbox"
+                            checked={ttBrandContent}
+                            onChange={(e) => setTtBrandContent(e.target.checked)}
+                            className="mt-0.5 h-4 w-4 accent-[#5B21B6]"
+                          />
+                          <span>
+                            <strong>Conteúdo patrocinado</strong> — marca de terceiro / parceria paga.
+                          </span>
+                        </label>
+                        {ttMissingCommercialChoice && (
+                          <p className="text-[11px] font-semibold text-red-700">
+                            Marque &ldquo;Sua marca&rdquo; e/ou &ldquo;Conteúdo patrocinado&rdquo;.
+                          </p>
+                        )}
+                        {ttBrandedWithSelfOnly && (
+                          <p className="text-[11px] font-semibold text-red-700">
+                            Conteúdo patrocinado não pode usar privacidade &ldquo;Somente eu&rdquo;.
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Summary of what will be sent to TikTok */}
+              <div className="rounded-xl border border-[#D8CEF0] bg-white p-3 text-xs text-[#1B1429]">
+                <p className="font-bold text-[#140B24]">Resumo do que será enviado ao TikTok</p>
+                <ul className="mt-1.5 space-y-1 text-[11px] text-[#584E6E]">
+                  <li>
+                    Conta:{' '}
+                    <strong className="text-[#140B24]">
+                      {ttCreatorInfo?.creatorNickname || selectedTikTokOAuthAccount.displayName} (@
+                      {ttCreatorInfo?.creatorUsername || selectedTikTokOAuthAccount.handle.replace(/^@/, '')})
+                    </strong>
+                  </li>
+                  <li>
+                    Modo:{' '}
+                    <strong className="text-[#140B24]">
+                      {ttIsDirectPost ? 'Direct Post (video.publish)' : 'Rascunho na caixa de entrada (video.upload)'}
+                    </strong>
+                  </li>
+                  <li>
+                    Legenda:{' '}
+                    <strong className="text-[#140B24]">
+                      {ttTitle.trim() || sharedCaption.trim() || '(vazia)'}
+                    </strong>
+                  </li>
+                  {ttIsDirectPost && (
+                    <>
+                      <li>
+                        Privacidade:{' '}
+                        <strong className={ttPrivacyLevel ? 'text-[#140B24]' : 'text-amber-800'}>
+                          {ttPrivacyLevel
+                            ? TIKTOK_PRIVACY_LABELS[ttPrivacyLevel] || ttPrivacyLevel
+                            : 'Não selecionada (obrigatória)'}
+                        </strong>
+                      </li>
+                      <li>
+                        Interações:{' '}
+                        <strong className="text-[#140B24]">
+                          Comentários {ttAllowComment ? 'sim' : 'não'} · Dueto{' '}
+                          {ttAllowDuet ? 'sim' : 'não'} · Costura {ttAllowStitch ? 'sim' : 'não'}
+                        </strong>
+                      </li>
+                      <li>
+                        Divulgação comercial:{' '}
+                        <strong className="text-[#140B24]">
+                          {!ttCommercialEnabled
+                            ? 'Não'
+                            : [
+                                ttBrandOrganic ? 'Sua marca' : '',
+                                ttBrandContent ? 'Conteúdo patrocinado' : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' + ') || 'Pendente'}
+                        </strong>
+                      </li>
+                    </>
+                  )}
+                  <li>
+                    Mídia gerada por IA (is_aigc):{' '}
+                    <strong className="text-[#140B24]">{aiGenerated ? 'Sim' : 'Não'}</strong>
+                  </li>
+                </ul>
+              </div>
+            </div>
+          )}
+
           <label className="flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-xl bg-[#FAFAFA] px-3.5 py-2.5 text-sm text-[#140B24]">
             <input
               type="checkbox"
@@ -1728,8 +2471,25 @@ export const UploadTab: React.FC<UploadTabProps> = ({
               onChange={(e) => setAiGenerated(e.target.checked)}
               className="h-4 w-4 accent-[#5B21B6]"
             />
-            <span>Declarar que contém mídia gerada por IA (quando exigido pela rede)</span>
+            <span>Declarar que contém mídia gerada por IA (is_aigc / quando exigido pela rede)</span>
           </label>
+
+          {selectedTikTokOAuthAccount && (
+            <label className="flex min-h-[44px] cursor-pointer items-start gap-2.5 rounded-xl border border-[#140B24] bg-white px-3.5 py-3 text-xs text-[#140B24]">
+              <input
+                type="checkbox"
+                checked={ttOwnerConfirmed}
+                onChange={(e) => setTtOwnerConfirmed(e.target.checked)}
+                className="mt-0.5 h-4 w-4 accent-[#5B21B6]"
+              />
+              <span>
+                <ShieldCheck className="mr-1 inline h-3.5 w-3.5 text-[#5B21B6]" />
+                Confirmo como dono da conta TikTok que revisei legenda, privacidade, interações,
+                divulgação comercial e declaração de IA, e autorizo o envio{' '}
+                <strong>{ttIsDirectPost ? 'via Direct Post' : 'como rascunho'}</strong>.
+              </span>
+            </label>
+          )}
 
           <div className="flex flex-wrap justify-between gap-2 border-t border-[#E4DFEE] pt-4">
             <button
@@ -1742,13 +2502,20 @@ export const UploadTab: React.FC<UploadTabProps> = ({
             </button>
             <button
               type="button"
-              disabled={scheduling || batchItems.length === 0 || selectedAccountIds.length === 0}
+              disabled={
+                scheduling ||
+                batchItems.length === 0 ||
+                selectedAccountIds.length === 0 ||
+                ttConfirmationBlocked
+              }
               onClick={() => void handleConfirmBatch()}
-              className="inline-flex min-h-[48px] items-center gap-2 rounded-xl bg-[#A3E635] px-6 text-sm font-bold text-[#140B24] hover:bg-[#84CC16] disabled:opacity-60"
+              className="inline-flex min-h-[48px] items-center gap-2 rounded-xl bg-[#A3E635] px-6 text-sm font-bold text-[#140B24] hover:bg-[#84CC16] disabled:cursor-not-allowed disabled:opacity-60"
             >
               <Check className="h-4 w-4" />
               {scheduling
-                ? 'Agendando...'
+                ? scheduleMode === 'now'
+                  ? 'Publicando...'
+                  : 'Agendando...'
                 : scheduleMode === 'now'
                   ? `Confirmar e publicar agora (${batchItems.length})`
                   : `Confirmar agendamento (${batchItems.length})`}

@@ -48,6 +48,13 @@ const STATUS_LABELS: Record<PostStatus, { label: string; color: string }> = {
   failed: { label: 'Erro', color: 'text-red-700' },
 };
 
+const TIKTOK_PRIVACY_LABELS: Record<string, string> = {
+  PUBLIC_TO_EVERYONE: 'Público',
+  MUTUAL_FOLLOW_FRIENDS: 'Amigos mútuos',
+  FOLLOWER_OF_CREATOR: 'Seguidores',
+  SELF_ONLY: 'Somente eu (privado)',
+};
+
 export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate, onGoToAccounts }) => {
   const [filter, setFilter] = useState<'all' | 'scheduled' | 'published' | 'failed'>('all');
   const [viewMode, setViewMode] = useState<'grouped' | 'timeline'>('timeline');
@@ -506,6 +513,53 @@ export const QueueTab: React.FC<QueueTabProps> = ({ dashboard, onUpdate, onGoToA
                     <p className="mt-2 line-clamp-2 text-sm text-[#1B1429]">
                       {post.baseCaption || <em className="text-[#584E6E]">Sem legenda definida</em>}
                     </p>
+
+                    {post.tiktokConfig && (
+                      <div className="mt-2.5 rounded-xl border border-[#D8CEF0] bg-[#FAFAFA] px-3 py-2 text-[11px] text-[#584E6E]">
+                        <span className="font-bold text-[#140B24]">
+                          TikTok ({post.tiktokConfig.mode === 'direct_post' ? 'Direct Post' : 'Rascunho'}):
+                        </span>{' '}
+                        {post.tiktokConfig.mode === 'direct_post' ? (
+                          <>
+                            <span>
+                              Privacidade:{' '}
+                              <strong className="text-[#140B24]">
+                                {TIKTOK_PRIVACY_LABELS[post.tiktokConfig.privacyLevel] ||
+                                  post.tiktokConfig.privacyLevel ||
+                                  'Não definida'}
+                              </strong>
+                            </span>
+                            {' · '}
+                            <span>
+                              Interações: Comentários {post.tiktokConfig.disableComment ? 'não' : 'sim'}, Dueto{' '}
+                              {post.tiktokConfig.disableDuet ? 'não' : 'sim'}, Costura{' '}
+                              {post.tiktokConfig.disableStitch ? 'não' : 'sim'}
+                            </span>
+                            {' · '}
+                            <span>
+                              Comercial:{' '}
+                              <strong className="text-[#140B24]">
+                                {post.tiktokConfig.brandOrganicToggle || post.tiktokConfig.brandContentToggle
+                                  ? [
+                                      post.tiktokConfig.brandOrganicToggle ? 'Sua marca' : '',
+                                      post.tiktokConfig.brandContentToggle ? 'Conteúdo patrocinado' : '',
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' + ')
+                                  : 'Não'}
+                              </strong>
+                            </span>
+                            {' · '}
+                          </>
+                        ) : null}
+                        <span>
+                          IA (is_aigc):{' '}
+                          <strong className="text-[#140B24]">
+                            {post.tiktokConfig.isAigc ? 'Sim' : 'Não'}
+                          </strong>
+                        </span>
+                      </div>
+                    )}
 
                     {isOverdueWaiting && (
                       <div className="mt-2.5 flex items-center gap-2 rounded-xl bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900">

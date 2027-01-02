@@ -131,9 +131,9 @@ export async function apiRequest<T>(
     try {
       const contentType = res.headers.get('content-type') || '';
       if (contentType.includes('application/json')) {
-        const data = (await res.json()) as { error?: string; code?: string };
+        const data = (await res.json()) as { error?: string; code?: string; errorCode?: string };
         if (data.error) message = data.error;
-        if (data.code) code = data.code;
+        if (data.code || data.errorCode) code = data.code || data.errorCode;
       } else {
         // Non-JSON response (e.g., proxy 413 HTML page or 502 gateway page)
         await res.text().catch(() => '');

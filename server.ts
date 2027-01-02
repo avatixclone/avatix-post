@@ -4047,6 +4047,7 @@ async function bootstrapServer() {
     saveDb();
     res.status(201).json({
       count: created.length,
+      postIds: created.map((p) => p.id),
       hashtagWarnings: Array.from(new Set(hashtagWarnings)),
       dashboard: buildDashboardSnapshot(user, req),
     });
